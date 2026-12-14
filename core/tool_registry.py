@@ -13,26 +13,16 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-# 19 Slim Always-Active Core & Macro Tools (cuts recurring schema token cost by ~45% for small/cheap LLMs)
+# 9 Slim Always-Active Core Tools; specialist & macro tools auto-load via INTENT_ROUTER_RULES or search_qgis_tools
 CORE_ACTIVE_TOOLS: tuple[str, ...] = (
     "get_project_context",
     "get_layer_info",
     "get_features",
     "get_field_statistics",
-    "get_algorithm_help",
     "run_processing",
     "add_data",
     "set_layer_style",
-    "render_map",
-    "plan_spatial_workflow",
-    "prepare_clean_layer",
-    "spatial_aggregate_smart",
-    "apply_cartographic_theme",
-    "export_ogc_geopackage_bundle",
-    "audit_cartography_and_quality",
-    "workspace_list_folder",
-    "workspace_load_to_canvas",
-    "connection_list_sources",
+    "manage_layer_tree",
     "ask_user",
 )
 
@@ -57,11 +47,23 @@ INTENT_ROUTER_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "persil", "kawasan-hutan", "kawasan hutan", "konsesi", "jaringan jalan",
             "datum", "srgi", "dgn95", "repair", "perbaiki geometri",
         ),
-        ("geoqc_audit_layer", "geoqc_repair_safely", "geoqc_audit_folder"),
+        ("geoqc_audit_layer", "geoqc_repair_safely", "geoqc_audit_folder", "prepare_clean_layer"),
     ),
     (
-        ("folder", "file", "files", "read", "write", "script", "qml", "sld", "markdown", "csv", "json", "grep", "search", "rename", "move", "delete", "export", "baca", "tulis", "cari", "simpan", "ekspor"),
-        ("workspace_read_file", "workspace_search_text", "workspace_write_file", "workspace_manage_files", "workspace_export_to_folder", "export_layer"),
+        ("reproject", "utm", "crs", "proyeksi", "clean", "bersihkan", "spatial join", "agregasi", "aggregate", "dissolve", "maup", "workflow", "rencana", "pipeline", "buffer", "clip", "intersect", "overlay"),
+        ("prepare_clean_layer", "spatial_aggregate_smart", "plan_spatial_workflow", "get_algorithm_help"),
+    ),
+    (
+        ("choropleth", "graduated", "categorized", "jenks", "quantile", "colorbrewer", "warna", "simbologi", "symbology", "style", "tema", "render", "preview", "snapshot", "screenshot", "peta", "map", "kartografi"),
+        ("apply_cartographic_theme", "audit_cartography_and_quality", "render_map", "set_layer_labels"),
+    ),
+    (
+        ("gpkg", "geopackage", "sld", "qml", "iso", "lineage", "export", "ekspor", "simpan"),
+        ("export_ogc_geopackage_bundle", "export_layer", "workspace_export_to_folder"),
+    ),
+    (
+        ("folder", "file", "files", "read", "write", "script", "markdown", "csv", "json", "grep", "search", "rename", "move", "delete", "baca", "tulis", "cari", "muat", "load"),
+        ("workspace_list_folder", "workspace_load_to_canvas", "workspace_read_file", "workspace_search_text", "workspace_write_file", "workspace_manage_files"),
     ),
     (
         ("database", "postgres", "postgis", "mssql", "sql server", "oracle", "spatialite", "browser", "connection", "koneksi", "wms", "wmts", "wfs", "oapif", "ogc", "wcs", "stac", "cloud", "s3", "gcs", "azure", "scene", "3d tile", "sensorthings", "sensor", "vector tile", "xyz", "arcgis", "geoserver", "sql", "table", "tabel"),
@@ -76,8 +78,8 @@ INTENT_ROUTER_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("fetch_osm_overpass", "search_stac_catalog", "geocode", "reverse_geocode", "add_basemap_xyz"),
     ),
     (
-        ("select", "seleksi", "filter", "expression", "ekspresi", "group", "grup", "order", "urutan", "visibility", "zoom", "remove", "hapus layer"),
-        ("list_layers", "list_algorithms", "evaluate_expression", "select_features", "zoom_to_layer", "set_layer_visibility", "manage_layer_tree"),
+        ("select", "seleksi", "filter", "expression", "ekspresi", "group", "grup", "order", "urutan", "visibility", "zoom", "remove", "hapus layer", "algoritma", "algorithm"),
+        ("list_layers", "list_algorithms", "get_algorithm_help", "evaluate_expression", "select_features", "zoom_to_layer", "set_layer_visibility"),
     ),
 )
 
@@ -210,7 +212,7 @@ class ToolRegistry:
         res = spec.handler(call_args)
         return res if isinstance(res, dict) else {"result": res}
 
-    def suggest_for_prompt(self, prompt_text: str, *, read_only: bool = False, limit: int = 8) -> list[str]:
+    def suggest_for_prompt(self, prompt_text: str, *, read_only: bool = False, limit: int = 6) -> list[str]:
         low = str(prompt_text or "").lower()
         if not low.strip():
             return []
@@ -235,7 +237,7 @@ class ToolRegistry:
         read_only: bool = False,
         provider_kind: str = "custom",
         prompt_hint: str = "",
-        max_tools: int = 28,
+        max_tools: int = 18,
     ) -> list[dict[str, Any]]:
         selected: list[str] = []
         seen: set[str] = set()
@@ -277,7 +279,7 @@ class ToolRegistry:
                     "step_label",
                     {
                         "type": "string",
-                        "description": "Brief human progress phrase (4-9 words) in the user's language using natural GIS practitioner terms (never stiff literal translations).",
+                        "description": "4-9 word progress label in the user's language using natural GIS terms.",
                     },
                 )
                 clean_params = {**clean_params, "type": "object", "properties": props}

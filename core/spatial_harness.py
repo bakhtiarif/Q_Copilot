@@ -549,9 +549,23 @@ def build_post_execution_digest(tool_name: str, args: dict[str, Any], result: An
                     digest["features"] = fc
                     if fc == 0:
                         digest["warning"] = "OUTPUT_IS_EMPTY (0 features) — verify filter, CRS, or spatial overlap."
+            elif hasattr(lyr, "bandCount") and hasattr(lyr, "width") and hasattr(lyr, "height"):
+                w_px = int(lyr.width()) if callable(lyr.width) else 0
+                h_px = int(lyr.height()) if callable(lyr.height) else 0
+                bands = int(lyr.bandCount()) if callable(lyr.bandCount) else 0
+                if w_px > 0 and h_px > 0:
+                    digest["raster_dimensions"] = f"{w_px}x{h_px} px"
+                if bands > 0:
+                    digest["bands"] = bands
+                if hasattr(lyr, "rasterUnitsPerPixelX") and callable(lyr.rasterUnitsPerPixelX):
+                    px_x = float(lyr.rasterUnitsPerPixelX())
+                    px_y = float(lyr.rasterUnitsPerPixelY()) if hasattr(lyr, "rasterUnitsPerPixelY") else px_x
+                    if px_x > 0:
+                        digest["pixel_size"] = [round(px_x, 6), round(px_y, 6)]
             wb = layer_wgs84_bounds(lyr)
             if wb is not None:
                 digest["bbox_wgs84"] = [round(x, 4) for x in wb]
+                digest["location_grounding_note"] = "Do NOT guess administrative place names from bbox_wgs84; report CRS/extent only unless verified."
                 sw = detect_swapped_lat_lon(*wb)
                 if sw:
                     digest["axis_warning"] = sw

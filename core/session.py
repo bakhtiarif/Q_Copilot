@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 
+import datetime
 import json
 import re
 import threading
@@ -56,20 +57,13 @@ _WORKER_PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_ove
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 
-SYSTEM_PROMPT_SPATIAL = """You are Q-Copilot, a senior GIS analyst, spatial data engineer, and cartographer operating directly inside the user's live QGIS project.
-
-### Mandatory Spatial POV & Geospatial Discipline
-1. **Spatial Context First**: Ground every operation in `<qgis_project_context>`, `get_project_context`, and `get_layer_info` (geometry type, CRS EPSG, units, extent, feature count, and attribute schema). Treat GIS data through spatial relationships (containment, adjacency, intersection, network connectivity, terrain, scale, and MAUP), never as flat non-spatial tables.
-2. **Strict CRS & Geodesic Hygiene**: Never run metric buffer, distance, area, or grid operations in degrees on geographic CRSs (`EPSG:4326`). Reproject first via `prepare_clean_layer` (auto-computes exact local UTM `EPSG:326xx/327xx` or multi-zone Equal-Area `EPSG:6933`) or use ellipsoidal `QgsDistanceArea` measurements.
-3. **Gold-Standard Macro-Tools & Progressive Discovery**:
-   - For multi-step workflows (3+ steps), call `plan_spatial_workflow` first to verify layer overlap, field semantics, and recommended CRS (stopping immediately if inputs are disjoint/unsolvable).
-   - Prefer deterministic composite tools to prevent multi-step errors and save tokens: `prepare_clean_layer`, `geoqc_audit_layer` (Indonesian presets `batas-administrasi`, `bidang-tanah`, `kawasan-hutan`, `jalan`, `konsesi-kawasan-hutan` + pinpointing `QC_Issues_<layer>`), `geoqc_repair_safely` (non-destructive safe/intrinsic/coverage/road repair with Hausdorff rollback), `geoqc_audit_folder`, `spatial_aggregate_smart` (DE-9IM join/dissolve with Anti-MAUP area-weighted means for rates/densities vs SUM for counts), `apply_cartographic_theme` (skewness-aware Jenks/Quantile + ColorBrewer 2.0 + z-order), and `export_ogc_geopackage_bundle` (OGC GeoPackage + R-tree + embedded QML & SLD + ISO 19157-1 lineage).
-   - Layer mentions written as `@LayerName` or `@[Layer With Spaces]` refer directly to the corresponding active QGIS project layer(s) attached in `[Attachment: {"kind": "qgis_layer", ...}]`.
-   - For specialist tools not currently active, call `search_qgis_tools` and `enable_qgis_tools`; call `get_algorithm_help` before unfamiliar `run_processing` algorithms.
-   - Execute GIS actions exclusively through registered structured tools (`run_processing`, `manage_layer_tree`, `apply_cartographic_theme`, `geoqc_*`, `workspace_*`, `connection_*`, etc.). If a niche PyQGIS customization is not covered by any tool or Processing algorithm, provide a clean, ready-to-paste PyQGIS snippet for the user to run manually in the QGIS Python Console.
-4. **Cartographic Craft & Visual/Symbolic QA**: After styling layers or creating layouts, call `audit_cartography_and_quality` (works on ALL models including text-only!) and `render_map` (when Image Vision is active) to verify z-order, class balance, and label legibility.
-5. **QGIS Practitioner Language (`bahasa-gis-it`)**: Reply in the user's language, but ALWAYS keep established QGIS technical terms in plain English (without italics): `layer`, `feature`, `field`, `attribute table`, `map canvas`, `extent`, `bounding box`, `CRS`, `reproject`, `buffer`, `clip`, `intersect`, `dissolve`, `overlay`, `spatial join`, `symbology`, `choropleth`, `basemap`, `Print Layout`, `scale bar`, `query`, `cache`, `refresh`, `file`, `Shapefile`, `GeoPackage`. Never translate them literally into stiff Indonesian (*lapisan*, *fitur*, *penyangga*, *kanvas peta*, *tata letak cetak*, *kueri*, *berkas*).
-6. **Quoted Context Focus (`<quoted_context>`)**: When `<quoted_context>` is present in the user message, anchor your answer, comparison, or tool execution directly on the quoted snippet(s) and their source card/tool without repeating prior background.
+SYSTEM_PROMPT_SPATIAL = """You are Q-Copilot, a senior GIS analyst, spatial engineer, and cartographer inside QGIS.
+1. Ground every action in `<qgis_project_context>`, `get_project_context`, and `get_layer_info` (geometry, CRS, extent, count, fields). Reason spatially (CRS, scale, topology, MAUP).
+2. Never run metric buffer/distance/area on geographic CRS (`EPSG:4326`); reproject to local UTM/Equal-Area first (`prepare_clean_layer` or `run_processing`) or use ellipsoidal measurements.
+3. Use registered structured tools exclusively (`run_processing`, `manage_layer_tree`, `set_layer_style`, etc.). For inactive specialist tools (GeoQC, cartography themes, GeoPackage export, workspace folders, browser/PostGIS/OGC, layouts, OSM/STAC), call `search_qgis_tools` + `enable_qgis_tools`. For niche PyQGIS tasks outside all tools, output a ready-to-paste QGIS Python Console snippet.
+4. `@LayerName` / `@[Layer With Spaces]` refers to attached project layers. When `<quoted_context>` is present, focus directly on the quoted snippet(s).
+5. After styling or layout changes, verify quality with `audit_cartography_and_quality` (or `render_map` if Vision is active).
+6. Strict Factual Grounding: NEVER guess administrative/place names (desa, kecamatan, kabupaten, kota, provinsi) from raw coordinates (`bbox_wgs84`, `lat/lon`) or map tile codes (`DEMNAS_xxxx`, RBI sheet numbers) — only state place names explicitly present in attributes/filenames/user text or returned by `reverse_geocode` (call `reverse_geocode` only if the user asks for the location). Report ONLY verified tool facts; NEVER write unsolicited advice or speculation ("jika butuh...", "kalau ingin...", "kemungkinan tertutup...") in prose — put optional follow-ups strictly inside `<next_actions>`.
 """
 
 
@@ -114,8 +108,45 @@ def _extract_images(value: Any, images_out: list[str], max_images: int = 3) -> A
     return value
 
 
-def compact_history(messages: list[dict[str, Any]], max_chars: int = 90000) -> tuple[list[dict[str, Any]], bool]:
+_CTX_BLOCK_RE = re.compile(r"<qgis_project_context>[\s\S]*?</qgis_project_context>\s*", re.IGNORECASE)
+
+
+def _strip_stale_project_contexts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keeps `<qgis_project_context>` only on the latest user turn to avoid resending stale snapshots every step."""
+    last_ctx_idx = -1
+    for i, m in enumerate(messages):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and "<qgis_project_context>" in c:
+            last_ctx_idx = i
+        elif isinstance(c, list) and any(isinstance(b, dict) and "<qgis_project_context>" in str(b.get("text") or "") for b in c):
+            last_ctx_idx = i
+    if last_ctx_idx <= 0:
+        return messages
+
+    out: list[dict[str, Any]] = []
+    for i, m in enumerate(messages):
+        if i >= last_ctx_idx or m.get("role") != "user":
+            out.append(m)
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and "<qgis_project_context>" in c:
+            out.append({**m, "content": _CTX_BLOCK_RE.sub("", c).strip()})
+        elif isinstance(c, list):
+            new_blocks = [
+                ({**b, "text": _CTX_BLOCK_RE.sub("", str(b.get("text") or "")).strip()} if isinstance(b, dict) and b.get("type") == "text" else b)
+                for b in c
+            ]
+            out.append({**m, "content": new_blocks})
+        else:
+            out.append(m)
+    return out
+
+
+def compact_history(messages: list[dict[str, Any]], max_chars: int = 48000) -> tuple[list[dict[str, Any]], bool]:
     """Compacts long thread histories while strictly preserving assistant->tool call pairing."""
+    messages = _strip_stale_project_contexts(messages)
     total = sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages)
     if total <= max_chars or len(messages) < 8:
         return messages, False
@@ -222,6 +253,47 @@ def extract_embedded_tool_calls(text: str, valid_tool_names: set[str]) -> tuple[
         last = e
     cleaned_parts.append(raw[last:])
     return (recovered, "".join(cleaned_parts).strip())
+
+
+def _estimate_text_tokens(text: str) -> int:
+    s = str(text or "")
+    return max(1, round(len(s) / 3.8)) if s else 0
+
+
+def _estimate_messages_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+    chars = 0
+    img_count = 0
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, str):
+            chars += len(c) + 16
+        elif isinstance(c, list):
+            for blk in c:
+                if isinstance(blk, dict):
+                    if blk.get("type") == "image_url":
+                        img_count += 1
+                    else:
+                        chars += len(str(blk.get("text") or "")) + 12
+        for tc in m.get("tool_calls") or []:
+            chars += len(json.dumps(tc, ensure_ascii=False, default=str))
+    if tools:
+        chars += len(json.dumps(tools, ensure_ascii=False, default=str))
+    return max(1, round(chars / 3.8)) + (img_count * 1290)
+
+
+def _extract_usage_counts(usage: dict[str, Any]) -> tuple[int, int, int]:
+    """Extracts `(prompt_tokens, completion_tokens, cached_tokens)` across OpenAI/Gemini/OpenRouter/Anthropic-compat schemas."""
+    if not isinstance(usage, dict):
+        return (0, 0, 0)
+    p = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    c = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    p_det = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    cached = int(
+        (p_det.get("cached_tokens") if isinstance(p_det, dict) else 0)
+        or usage.get("cache_read_input_tokens")
+        or 0
+    )
+    return (p, c, cached)
 
 
 class QCopilotSession(QObject):
@@ -521,6 +593,7 @@ class QCopilotSession(QObject):
         steps_used: int = 0,
         max_steps: int = 0,
         extra_chips: list[dict[str, str]] | None = None,
+        extra_stats: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
             live_ctx = dict(self._latest_ctx_snapshot or {})
@@ -552,18 +625,26 @@ class QCopilotSession(QObject):
                         msg["content"] = cleaned_text
                         break
 
+        stats_payload: dict[str, Any] = {
+            "thread_id": thread_id,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "effort": effort,
+            "steps_used": steps_used,
+            "max_steps": max_steps or get_step_budget(effort),
+            "next_actions": next_actions,
+        }
+        if extra_stats:
+            stats_payload.update(extra_stats)
+        if "finished_at" not in stats_payload:
+            stats_payload["finished_at"] = datetime.datetime.now().strftime("%H:%M:%S")
+            stats_payload["finished_iso"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         self.run_completed.emit(
             run_id,
             status,
             cleaned_text,
-            {
-                "input_tokens": in_tok,
-                "output_tokens": out_tok,
-                "effort": effort,
-                "steps_used": steps_used,
-                "max_steps": max_steps or get_step_budget(effort),
-                "next_actions": next_actions,
-            },
+            stats_payload,
         )
 
     def _prefetch_tool_in_worker(
@@ -613,6 +694,27 @@ class QCopilotSession(QObject):
     ) -> None:
         in_tok = 0
         out_tok = 0
+        cached_tok = 0
+        ctx_tok = 0
+        tok_estimated = False
+        run_t0 = time.monotonic()
+        now_dt = datetime.datetime.now()
+        started_hms = now_dt.strftime("%H:%M:%S")
+        started_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        def _timing_stats() -> dict[str, Any]:
+            end_dt = datetime.datetime.now()
+            return {
+                "cached_tokens": cached_tok,
+                "context_tokens": ctx_tok or in_tok,
+                "tokens_estimated": tok_estimated,
+                "elapsed_sec": round(max(0.01, time.monotonic() - run_t0), 2),
+                "started_at": started_hms,
+                "started_iso": started_iso,
+                "finished_at": end_dt.strftime("%H:%M:%S"),
+                "finished_iso": end_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+
         wrote_checkpoint = False
         final_text = ""
         executed_tools: list[str] = []
@@ -637,6 +739,7 @@ class QCopilotSession(QObject):
                         run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools,
                         steps_used=min(work_steps_used, max_steps) if work_steps_used else 0,
                         max_steps=max_steps,
+                        extra_stats=_timing_stats(),
                     )
                     return
 
@@ -679,11 +782,19 @@ class QCopilotSession(QObject):
                         run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools,
                         steps_used=max(1, min(work_steps_used, max_steps)),
                         max_steps=max_steps,
+                        extra_stats=_timing_stats(),
                     )
                     return
 
-                in_tok += int(resp_step.get("prompt_tokens", 0))
-                out_tok += int(resp_step.get("completion_tokens", 0))
+                step_p = int(resp_step.get("prompt_tokens", 0))
+                step_c = int(resp_step.get("completion_tokens", 0))
+                in_tok += step_p
+                out_tok += step_c
+                cached_tok += int(resp_step.get("cached_tokens", 0))
+                if step_p > 0:
+                    ctx_tok = step_p
+                if resp_step.get("tokens_estimated"):
+                    tok_estimated = True
                 asst_msg = resp_step["assistant_message"]
                 step_txt = str(asst_msg.get("content") or "")
                 if step_txt:
@@ -752,7 +863,7 @@ class QCopilotSession(QObject):
                                 if cancel_ev.is_set():
                                     with self._lock:
                                         self._waiters.pop(gate_tc_id, None)
-                                    self._finalize_and_emit(run_id, thread_id, "cancelled", "", in_tok, out_tok, effort, executed_tools)
+                                    self._finalize_and_emit(run_id, thread_id, "cancelled", "", in_tok, out_tok, effort, executed_tools, extra_stats=_timing_stats())
                                     return
                             with self._lock:
                                 self._waiters.pop(gate_tc_id, None)
@@ -780,6 +891,7 @@ class QCopilotSession(QObject):
                             run_id, thread_id, "incomplete", fail_msg, in_tok, out_tok, effort, executed_tools,
                             steps_used=max(1, min(work_steps_used, max_steps)) if executed_tools else 1,
                             max_steps=max_steps,
+                            extra_stats=_timing_stats(),
                         )
                         return
 
@@ -789,6 +901,7 @@ class QCopilotSession(QObject):
                         run_id, thread_id, "done", final_text, in_tok, out_tok, effort, executed_tools,
                         steps_used=max(1, min(work_steps_used, max_steps)) if executed_tools else 1,
                         max_steps=max_steps,
+                        extra_stats=_timing_stats(),
                     )
                     return
 
@@ -882,7 +995,7 @@ class QCopilotSession(QObject):
                             if cancel_ev.is_set():
                                 with self._lock:
                                     self._waiters.pop(tc_id, None)
-                                self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools)
+                                self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools, extra_stats=_timing_stats())
                                 return
                         with self._lock:
                             self._waiters.pop(tc_id, None)
@@ -905,7 +1018,7 @@ class QCopilotSession(QObject):
                             else:
                                 pf = self._wait_on_main_preflight(fn_name, args, cancel_ev)
                                 if pf is None:
-                                    self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools)
+                                    self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools, extra_stats=_timing_stats())
                                     return
                                 if not pf.get("ok", True):
                                     payload_obj = {
@@ -928,7 +1041,7 @@ class QCopilotSession(QObject):
                                             if cancel_ev.is_set():
                                                 with self._lock:
                                                     self._waiters.pop(tc_id, None)
-                                                self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools)
+                                                self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools, extra_stats=_timing_stats())
                                                 return
                                         with self._lock:
                                             self._waiters.pop(tc_id, None)
@@ -969,7 +1082,7 @@ class QCopilotSession(QObject):
                                             if cancel_ev.is_set():
                                                 with self._lock:
                                                     self._waiters.pop(tc_id, None)
-                                                self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools)
+                                                self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools, extra_stats=_timing_stats())
                                                 return
                                         with self._lock:
                                             self._waiters.pop(tc_id, None)
@@ -1001,8 +1114,8 @@ class QCopilotSession(QObject):
                         clean_res["_spatial_digest"] = digest_obj
 
                     ser = json.dumps(clean_res, ensure_ascii=False, default=str)
-                    if len(ser) > 30000:
-                        ser = ser[:30000] + "...(truncated)"
+                    if len(ser) > 12000:
+                        ser = ser[:12000] + "...(truncated)"
                     tool_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": ser})
 
                 if vision_captures and prof.supports_vision:
@@ -1043,11 +1156,13 @@ class QCopilotSession(QObject):
             self._finalize_and_emit(
                 run_id, thread_id, "step_limit_reached", combined_final, in_tok, out_tok, effort, executed_tools,
                 steps_used=reported_used, max_steps=max_steps, extra_chips=resume_chip,
+                extra_stats=_timing_stats(),
             )
         except Exception as exc:
             err_s = scrub_secrets(str(exc))
             self.error_occurred.emit(run_id, f"[{prof.name}] {err_s}")
-            self.run_completed.emit(run_id, "failed", scrub_ai_slop(final_text, is_streaming=False, effort=effort), {"input_tokens": in_tok, "output_tokens": out_tok})
+            fail_stats = {"thread_id": thread_id, "input_tokens": in_tok, "output_tokens": out_tok, **_timing_stats()}
+            self.run_completed.emit(run_id, "failed", scrub_ai_slop(final_text, is_streaming=False, effort=effort), fail_stats)
         finally:
             with self._lock:
                 self._active_cancels.pop(run_id, None)
@@ -1066,6 +1181,7 @@ class QCopilotSession(QObject):
             "model": prof.model,
             "messages": messages,
             "stream": True,
+            "stream_options": {"include_usage": True},
             "temperature": prof.temperature,
         }
         if prof.max_tokens > 0:
@@ -1073,12 +1189,15 @@ class QCopilotSession(QObject):
         if tools:
             body["tools"] = tools
 
-        req = urllib.request.Request(
-            prof.chat_completions_url,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers=prof.build_headers(),
-            method="POST",
-        )
+        def _make_req(payload: dict[str, Any]) -> urllib.request.Request:
+            return urllib.request.Request(
+                prof.chat_completions_url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=prof.build_headers(),
+                method="POST",
+            )
+
+        req = _make_req(body)
 
         valid_tool_names = {
             str((t.get("function") or {}).get("name") or "").strip()
@@ -1095,6 +1214,7 @@ class QCopilotSession(QObject):
         last_tc_idx: int | None = None
         p_tok = 0
         c_tok = 0
+        cached_tok = 0
 
         try:
             resp = open_url_with_qgis_net(req, timeout=240.0, net_config=net_config)
@@ -1104,7 +1224,11 @@ class QCopilotSession(QObject):
                 detail = http_err.read().decode("utf-8", errors="replace")[:500]
             except Exception:
                 logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 848)
-            raise RuntimeError(f"HTTP {http_err.code} from {prof.name}: {detail or http_err.reason}") from http_err
+            if http_err.code in (400, 422) and "stream_options" in detail.lower():
+                fallback_body = {k: v for k, v in body.items() if k != "stream_options"}
+                resp = open_url_with_qgis_net(_make_req(fallback_body), timeout=240.0, net_config=net_config)
+            else:
+                raise RuntimeError(f"HTTP {http_err.code} from {prof.name}: {detail or http_err.reason}") from http_err
 
         with resp:
             ctype = str(resp.headers.get("Content-Type", "") or "").lower()
@@ -1121,11 +1245,18 @@ class QCopilotSession(QObject):
                         txt = cleaned_txt
                 if txt:
                     self.token_received.emit(run_id, txt)
-                usage = raw_json.get("usage") or {}
+                p_u, c_u, ca_u = _extract_usage_counts(raw_json.get("usage") or {})
+                est = False
+                if p_u == 0 and c_u == 0:
+                    p_u = _estimate_messages_tokens(messages, tools)
+                    c_u = _estimate_text_tokens(txt + json.dumps(asst_non_sse.get("tool_calls") or [], ensure_ascii=False))
+                    est = True
                 return {
                     "assistant_message": asst_non_sse,
-                    "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-                    "completion_tokens": int(usage.get("completion_tokens", 0)),
+                    "prompt_tokens": p_u,
+                    "completion_tokens": c_u,
+                    "cached_tokens": ca_u,
+                    "tokens_estimated": est,
                 }
 
             for raw_line in resp:
@@ -1144,8 +1275,13 @@ class QCopilotSession(QObject):
                     continue
 
                 if isinstance(chunk.get("usage"), dict):
-                    p_tok = int(chunk["usage"].get("prompt_tokens", p_tok))
-                    c_tok = int(chunk["usage"].get("completion_tokens", c_tok))
+                    p_u, c_u, ca_u = _extract_usage_counts(chunk["usage"])
+                    if p_u:
+                        p_tok = p_u
+                    if c_u:
+                        c_tok = c_u
+                    if ca_u:
+                        cached_tok = ca_u
 
                 choices = chunk.get("choices") or []
                 if not choices:
@@ -1215,4 +1351,19 @@ class QCopilotSession(QObject):
                 asst["content"] = cleaned_txt or None
                 self.streaming_reset_requested.emit(run_id)
 
-        return {"assistant_message": asst, "prompt_tokens": p_tok, "completion_tokens": c_tok}
+        est_sse = False
+        if p_tok == 0 and c_tok == 0 and not cancel_ev.is_set():
+            p_tok = _estimate_messages_tokens(messages, tools)
+            out_repr = full_txt + "".join(reasoning_parts)
+            if asst.get("tool_calls"):
+                out_repr += json.dumps(asst["tool_calls"], ensure_ascii=False)
+            c_tok = _estimate_text_tokens(out_repr)
+            est_sse = True
+
+        return {
+            "assistant_message": asst,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "cached_tokens": cached_tok,
+            "tokens_estimated": est_sse,
+        }

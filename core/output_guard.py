@@ -577,82 +577,47 @@ def build_output_contract_prompt(
     load_info = estimate_prompt_task_load(user_prompt, eff)
 
     if eff == "low":
+        depth_rule = f"Effort LOW (max {step_max} step/{batch_max} task): 1–2 crisp factual sentences only; omit `<next_actions>` unless tasks remain."
+    elif eff in ("high", "max"):
         depth_rule = (
-            f"- **Active Effort = LOW (Telegraphic Mode · Quota: max {step_max} steps / {batch_max} tasks)**: "
-            "Maximum 1–2 crisp sentences stating ONLY the concrete outcome metrics "
-            "(layer name, feature count, area/statistic, CRS). Emit `<next_actions>[]</next_actions>` unless tasks remain queued or a spatial error blocks work."
-        )
-    elif eff == "max":
-        depth_rule = (
-            f"- **Active Effort = MAX (Full Pipeline Mode · Quota: max {step_max} steps / {batch_max} tasks)**: "
-            "Execute multi-stage pipelines thoroughly, state exact quantitative metrics, statistical distribution/skewness, "
-            "and CRS/datum/topology/MAUP trade-offs concisely without filler prose. Close with up to 2 grounded `<next_actions>`."
-        )
-    elif eff == "high":
-        depth_rule = (
-            f"- **Active Effort = HIGH (Deep Analytical Mode · Quota: max {step_max} steps / {batch_max} tasks)**: "
-            "State exact quantitative metrics, statistical distribution/skewness, "
-            "and CRS/datum/topology/MAUP trade-offs concisely without filler prose. Close with up to 2 grounded `<next_actions>`."
+            f"Effort {eff.upper()} (max {step_max} step/{batch_max} task): "
+            "for direct load/zoom/visibility/basemap actions use 1–2 factual sentences ONLY; "
+            "for analysis/geoprocessing state exact verified metrics and CRS/topology/MAUP facts concisely; up to 2 `<next_actions>`."
         )
     else:
         depth_rule = (
-            f"- **Active Effort = MEDIUM (Balanced Analyst Mode · Quota: max {step_max} steps / {batch_max} tasks)**:\n"
-            "  * For mechanical UI actions (zoom, visibility, single color tweak, simple lookup): 1 crisp status sentence, ZERO `<next_actions>`.\n"
-            "  * For geoprocessing, SQL/OGC queries, spatial joins, or symbology: state key result metrics (feature count, area/stats, CRS) "
-            "with **1 inline methodological clause** (e.g. `EPSG:32748 — UTM 48S`, `Jenks 5 kelas — skewness 2,3`) + any real data anomaly found, "
-            "followed by 1–2 project-grounded `<next_actions>`."
+            f"Effort MEDIUM (max {step_max} step/{batch_max} task): "
+            "1–2 factual sentences ONLY for load/zoom/visibility/basemap actions; "
+            "key verified metrics + 1 methodological note + up to 2 `<next_actions>` for analysis."
         )
 
     layer_names = [
         str(lyr.get("name") or "")
-        for lyr in ((project_ctx or {}).get("layers") or [])[:15]
+        for lyr in ((project_ctx or {}).get("layers") or [])[:12]
         if isinstance(lyr, dict) and lyr.get("name")
     ]
-    grounding_hint = f" Active project layers for grounding: {layer_names}." if layer_names else ""
+    grounding_hint = f" Layers: {layer_names}." if layer_names else ""
 
     budget_guard = ""
     if load_info["over_budget"]:
         est_n = load_info["estimated_tasks"]
-        pm_hint = (
-            " Also add 1 short clause suggesting saving recurring 6+ task pipelines as a QGIS `Processing Model`."
-            if load_info["suggest_processing_model"]
-            else ""
-        )
+        pm_hint = " Suggest saving recurring 6+ task pipelines as a QGIS Processing Model." if load_info["suggest_processing_model"] else ""
         budget_guard = (
-            f"\n\n<task_budget_guard>\n"
-            f"OVERLOADED PROMPT DETECTED (~{est_n} GIS tasks requested; Effort '{eff.upper()}' single-run budget is {batch_max} tasks / {step_max} steps).\n"
-            f"- Call `plan_spatial_workflow` first if 3+ layers/steps are involved.\n"
-            f"- State a concise 1-line notice up front: 'Workflow ini memuat ~{est_n} task (batas optimal Effort {eff.capitalize()}: {batch_max} task / {step_max} step sekali jalan). Batch 1 dijalankan dulu.'\n"
-            f"- Execute ONLY Batch 1 (the first {batch_max} tasks) cleanly to completion in this turn—do NOT rush all {est_n} tasks into step exhaustion.\n"
-            f"- Put the remaining tasks into `<next_actions>` (`Lanjutkan Batch 2: ...`) so the user can continue in 1 click.{pm_hint}\n"
-            f"</task_budget_guard>"
+            f"\n<task_budget_guard>~{est_n} tasks detected (Effort {eff.upper()} cap: {batch_max} tasks/{step_max} steps). "
+            f"State 1-line notice, run Batch 1 ({batch_max} tasks) cleanly, put remaining tasks in `<next_actions>` (`Lanjutkan Batch 2: ...`).{pm_hint}</task_budget_guard>"
         )
 
     return (
-        "\n\n### Mandatory Anti-Slop & Natural QGIS Language Contract (`bahasa-gis-it`)\n"
-        "1. **Zero Tool-Log Recap & Zero Meta-Openers**: The UI already displays executed process cards. NEVER narrate your step chronology "
-        "('First I checked...', 'Saya telah menjalankan tool...'), NEVER open with filler ('Tentu!', 'Berikut hasilnya:', 'Sure!'), "
-        "NEVER close with sign-offs ('Semoga membantu!', 'Silakan tanya lagi'), NEVER use `---` rules, and NEVER use decorative emojis.\n"
-        f"2. **Proportional Narrative & Task Quota by Effort**:\n{depth_rule}\n"
-        "3. **Natural Practitioner Phrasing Across All Non-English Languages (`bahasa-gis-it` & `step_label`)**:\n"
-        "   - Keep standard QGIS/GIS/IT terms in plain English WITHOUT italics: `layer` (`vector layer`, `raster layer`), `feature`, "
-        "`field`, `attribute table`, `map canvas`, `extent`, `bounding box`, `CRS`, `reproject` (`di-reproject`), `buffer`, `clip` (`di-clip`), "
-        "`intersect`, `dissolve`, `overlay`, `spatial join`, `symbology` (`graduated`, `categorized`, `choropleth`), `basemap`, `label`, `halo buffer`, "
-        "`Print Layout`, `legend`, `scale bar`, `query`, `filter`, `expression`, `cache`, `refresh`, `render` (`di-render`), `export`, `file`, `Shapefile`, `GeoPackage`, `Processing Model`.\n"
-        "   - NEVER use stiff literal translations: forbidden words are *lapisan*, *fitur* (for spatial objects), *bidang/ruas* (for fields), "
-        "*penyangga*, *pelarutan*, *pemotongan*, *tumpang susun*, *penggabungan spasial*, *proyeksi ulang*, *jangkauan/kotak pembatas*, "
-        "*kanvas peta*, *tata letak cetak*, *bilah skala*, *peta dasar*, *kueri*, *tembolok*, *segarkan*, *berkas*, or *berkas bentuk*.\n"
-        "   - **Human `step_label` Rule**: When calling tools with `step_label` (especially `run_processing`, `connection_query_or_write`, `manage_layer_tree`), "
-        "always write a natural 4–9 word human progress phrase in the user's active conversation language using real GIS practitioner idiom "
-        "(e.g. `'Mengatur label & halo pada layer Divisi 2'`, `'Clip layer aresta_div2 dengan batas PKKPR_SSP'`) — NEVER stiff dictionary translations or raw code jargon.\n"
-        "4. **Dock-Friendly Tables**: Keep Markdown tables to **at most 4 columns** so they fit the QGIS right dock cleanly.\n"
-        "5. **Conditional Clickable Next Actions (`<next_actions>`)**: ONLY when a logical QGIS follow-up or deferred task batch exists on real project data "
-        "(e.g. deferred Batch 2 tasks, unstyled output layer, detected invalid geometry/geographic CRS, graduated symbology, or GeoPackage/PDF export), "
-        "append a single `<next_actions>` JSON array at the VERY END of your message (max 2 items; omit completely on trivial commands). "
-        "Write labels and prompts in crisp practitioner QGIS terms naming an exact layer, field, or connection:"
-        f"{grounding_hint}\n"
-        '`<next_actions>[{"label": "Choropleth Jenks luas_ha", "prompt": "Buat choropleth Jenks ColorBrewer di layer persil_clean pakai field luas_ha"}]</next_actions>`'
-        + budget_guard
+        "\n\n### Output & Factual Grounding Rules (`bahasa-gis-it`)\n"
+        f"- No step-recap, filler openers/closers, `---`, or emojis. {depth_rule}\n"
+        "- Zero Hallucination & Zero Unsolicited Advice: NEVER infer/guess place or administrative names (kabupaten/kota/provinsi) from raw bbox/coordinates or tile codes — report only verified CRS/extent/metrics from tool output. NEVER add speculative prose ('kemungkinan...', 'jika butuh...', 'kalau ingin...'); place optional follow-up ideas ONLY inside `<next_actions>`.\n"
+        "- Reply in the user's language keeping QGIS/GIS terms in plain English (no italics): "
+        "layer, feature, field, attribute table, map canvas, extent, CRS, reproject, buffer, clip, intersect, dissolve, "
+        "spatial join, symbology, choropleth, basemap, Print Layout, legend, scale bar, query, cache, refresh, export, file, GeoPackage. "
+        "Never use stiff translations (lapisan, fitur, penyangga, kanvas peta, tata letak cetak, kueri, berkas). "
+        "Keep `step_label` natural (4–9 words) and Markdown tables ≤ 4 columns.\n"
+        "- Append `<next_actions>[{\"label\":\"...\",\"prompt\":\"...\"}]</next_actions>` at the end ONLY when a grounded follow-up exists (max 2)."
+        f"{grounding_hint}{budget_guard}"
     )
 
 

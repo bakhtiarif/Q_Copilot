@@ -12,8 +12,10 @@ from __future__ import annotations
 import logging
 
 import base64
+import datetime
 import html
 import re
+import time
 from typing import Any
 
 from qgis.PyQt.QtCore import QTimer, Qt, pyqtSignal
@@ -33,6 +35,32 @@ from ..core.compat import qt_enum
 from ..core.output_guard import humanize_tool_call, scrub_ai_slop, summarize_tool_outcome
 from ..core.profiles import scrub_payload
 from .theme import ThemePalette
+
+def format_token_count(n: int, approx: bool = False) -> str:
+    """Formats token integers compactly like Claude Code (`840`, `2.4k`, `128.5k`)."""
+    val = max(0, int(n or 0))
+    prefix = "~" if (approx and val > 0) else ""
+    if val >= 1_000_000:
+        return f"{prefix}{val / 1_000_000:.2f}M"
+    if val >= 10_000:
+        return f"{prefix}{val / 1_000:.1f}k"
+    if val >= 1_000:
+        return f"{prefix}{val / 1_000:.2f}k".replace(".00k", "k")
+    return f"{prefix}{val}"
+
+
+def format_duration(sec: float) -> str:
+    """Formats elapsed seconds cleanly (`0.8s`, `14.2s`, `1m 18s`)."""
+    s = max(0.0, float(sec or 0.0))
+    if s < 60.0:
+        return f"{s:.1f}s"
+    mins = int(s // 60)
+    rem = int(round(s % 60))
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hrs = mins // 60
+    return f"{hrs}h {mins % 60:02d}m"
+
 
 MAX_ACTIVE_QUOTES = 3
 MAX_QUOTE_CHARS = 600
@@ -327,6 +355,15 @@ class UserMessageBubble(QFrame):
         lbl.setText(markdown_to_html(text, palette))
         lay.addWidget(lbl)
 
+        now_dt = datetime.datetime.now()
+        ts_lbl = QLabel(now_dt.strftime("%H:%M:%S"), self)
+        ts_lbl.setToolTip(f"Dikirim pada {now_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+        ts_lbl.setStyleSheet(f"color:{palette.text_muted};font-size:10.5px;")
+        align_r = qt_enum(Qt, "AlignmentFlag.AlignRight", "AlignRight")
+        if align_r is not None:
+            ts_lbl.setAlignment(align_r)
+        lay.addWidget(ts_lbl)
+
 
 class AssistantMessageCard(QFrame):
     """
@@ -504,23 +541,56 @@ class AssistantMessageCard(QFrame):
     def set_usage_footer(self, status: str, stats: dict[str, Any]) -> None:
         in_t = int(stats.get("input_tokens", 0) or 0)
         out_t = int(stats.get("output_tokens", 0) or 0)
+        cached_t = int(stats.get("cached_tokens", 0) or 0)
+        est = bool(stats.get("tokens_estimated", False))
+        elapsed = float(stats.get("elapsed_sec", 0.0) or 0.0)
+        started_at = str(stats.get("started_at") or "")
+        finished_at = str(stats.get("finished_at") or "")
         s_used = int(stats.get("steps_used", 0) or 0)
         s_max = int(stats.get("max_steps", 0) or 0)
-        parts = []
+
+        parts: list[str] = []
+        if finished_at:
+            parts.append(finished_at)
+        if elapsed > 0:
+            parts.append(f"⏱ {format_duration(elapsed)}")
         if s_used and s_max:
             parts.append(f"Step {s_used}/{s_max}")
         if in_t or out_t:
-            parts.append(f"{in_t + out_t:,} tokens ({in_t:,} in · {out_t:,} out)")
+            tot_s = format_token_count(in_t + out_t, approx=est)
+            in_s = format_token_count(in_t, approx=est)
+            out_s = format_token_count(out_t, approx=est)
+            tok_seg = f"↑ {in_s} in · ↓ {out_s} out ({tot_s} tok)"
+            if cached_t > 0:
+                tok_seg += f" · ⚡ {format_token_count(cached_t)} cached"
+            parts.append(tok_seg)
         if status == "step_limit_reached":
             parts.append("batas step tercapai")
         elif status == "incomplete":
             parts.append("BELUM SELESAI")
         elif status and status != "done":
             parts.append(status)
+
         if parts:
             self._meta.setText(" · ".join(parts))
+            tip_lines = []
+            if started_at or finished_at:
+                tip_lines.append(f"Mulai: {started_at or '-'} · Selesai: {finished_at or '-'}")
+            if elapsed > 0:
+                tip_lines.append(f"Durasi penyelesaian: {elapsed:.2f} detik")
+            if in_t or out_t:
+                est_note = " (estimasi lokal)" if est else ""
+                tip_lines.append(
+                    f"Input: {in_t:,} token · Output: {out_t:,} token · Total: {in_t + out_t:,} token{est_note}"
+                )
+                if cached_t > 0:
+                    tip_lines.append(f"Prompt cache hit: {cached_t:,} token")
+            if tip_lines:
+                self._meta.setToolTip("\n".join(tip_lines))
             if status in ("incomplete", "failed"):
-                self._meta.setStyleSheet("color: #DC2626; font-weight: 600;")
+                self._meta.setStyleSheet("color: #DC2626; font-weight: 600; font-size: 11px;")
+            else:
+                self._meta.setStyleSheet(f"color: {self._palette.text_muted}; font-size: 11px;")
             self._meta.setVisible(True)
 
 
@@ -550,6 +620,11 @@ class ToolExecutionCard(QFrame):
         self._lang = lang or "id"
         self._human_label = humanize_tool_call(tool_name, self._args, lang=self._lang)
         self._plain_activity_text = self._human_label
+        self._t0 = time.monotonic()
+        start_dt = datetime.datetime.now()
+        self._started_hms = start_dt.strftime("%H:%M:%S")
+        self._started_iso = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+        self._finished = False
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 6, 10, 6)
@@ -575,7 +650,17 @@ class ToolExecutionCard(QFrame):
         if hasattr(self._title, "customContextMenuRequested"):
             self._title.customContextMenuRequested.connect(self._show_activity_context_menu)
         hdr.addWidget(self._title, 1)
+
+        self._time_lbl = QLabel(f"{self._started_hms} · 0.0s", self)
+        self._time_lbl.setStyleSheet(f"color:{palette.text_muted};font-size:10.5px;")
+        self._time_lbl.setToolTip(f"Dieksekusi pukul {self._started_iso} (sedang berjalan...)")
+        hdr.addWidget(self._time_lbl)
         lay.addLayout(hdr)
+
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(250)
+        self._live_timer.timeout.connect(self._tick_elapsed)
+        self._live_timer.start()
 
         self._img_lbl = QLabel(self)
         self._img_lbl.setVisible(False)
@@ -614,7 +699,25 @@ class ToolExecutionCard(QFrame):
         global_pos = self._title.mapToGlobal(pos) if hasattr(self._title, "mapToGlobal") else pos
         _exec_context_menu(menu, global_pos)
 
+    def _tick_elapsed(self) -> None:
+        if self._finished:
+            if self._live_timer.isActive():
+                self._live_timer.stop()
+            return
+        el = max(0.0, time.monotonic() - self._t0)
+        self._time_lbl.setText(f"{self._started_hms} · {format_duration(el)}")
+
     def mark_finished(self, result: Any) -> None:
+        self._finished = True
+        if self._live_timer.isActive():
+            self._live_timer.stop()
+        el = max(0.01, time.monotonic() - self._t0)
+        end_hms = datetime.datetime.now().strftime("%H:%M:%S")
+        self._time_lbl.setText(f"{self._started_hms} · {format_duration(el)}")
+        self._time_lbl.setToolTip(
+            f"Mulai eksekusi: {self._started_iso}\nSelesai: {end_hms}\nDurasi: {el:.2f} detik"
+        )
+
         is_err = isinstance(result, dict) and bool(result.get("_error"))
         self._badge.setText("!" if is_err else "✓")
         if hasattr(self._badge, "setStyleSheet"):

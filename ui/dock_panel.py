@@ -24,6 +24,7 @@ import logging
 import mimetypes
 import os
 import re
+import time
 from typing import Any
 
 _LOG = logging.getLogger("q_copilot")
@@ -73,6 +74,8 @@ from .chat_widgets import (
     ToolExecutionCard,
     UserMessageBubble,
     append_quote_bounded,
+    format_duration,
+    format_token_count,
 )
 from .connections_dialog import BrowserConnectionsDialog
 from .folders_dialog import ConnectedFoldersDialog
@@ -629,6 +632,12 @@ class QCopilotDock(_BaseDockWidget):
         self._stream_cards: dict[str, list[QWidget]] = {"thread-1": []}
         self._active_assistant_cards: dict[str, AssistantMessageCard] = {}
         self._active_tool_cards: dict[str, ToolExecutionCard] = {}
+        self._thread_usage: dict[str, dict[str, Any]] = {}
+        self._run_started_t0: float = 0.0
+        self._active_status_base: str = "Ready"
+        self._run_timer = QTimer(self)
+        self._run_timer.setInterval(500)
+        self._run_timer.timeout.connect(self._tick_active_run_timer)
 
         self._session = QCopilotSession(
             settings=self._settings,
@@ -693,9 +702,14 @@ class QCopilotDock(_BaseDockWidget):
 
         status_wrap = QHBoxLayout()
         status_wrap.setContentsMargins(12, 2, 12, 2)
+        status_wrap.setSpacing(8)
         self._lbl_status = QLabel("Ready", root)
         self._lbl_status.setProperty("muted", True)
         status_wrap.addWidget(self._lbl_status, 1)
+
+        self._lbl_token_badge = QLabel("", root)
+        self._lbl_token_badge.setVisible(False)
+        status_wrap.addWidget(self._lbl_token_badge)
         main_lay.addLayout(status_wrap)
 
         composer_outer = QVBoxLayout()
@@ -1028,6 +1042,7 @@ class QCopilotDock(_BaseDockWidget):
         self._chat_host.setCurrentWidget(scroll)
         has_msg = self._thread_has_messages.get(tid, False)
         self._stack.setCurrentIndex(1 if has_msg else 0)
+        self._refresh_thread_token_badge(tid)
 
     def _capture_auto_checkpoint(self, label: str) -> None:
         proj = None
@@ -1480,6 +1495,10 @@ class QCopilotDock(_BaseDockWidget):
         self._append_stream_widget(bubble, tid)
 
         self._update_send_button_visual(True)
+        self._run_started_t0 = time.monotonic()
+        self._active_status_base = "Mengirim permintaan..." if self._last_prompt_lang == "id" else "Sending request..."
+        self._lbl_status.setText(f"{self._active_status_base} · ⏱ 00:00")
+        self._run_timer.start()
         perm = str(self._cb_perm.currentData() or self._settings.permission_mode)
         eff = str(self._cb_effort.currentData() or self._settings.effort_level)
         self._session.send_message(
@@ -1493,6 +1512,8 @@ class QCopilotDock(_BaseDockWidget):
 
     def shutdown_dock(self) -> None:
         """Disconnects all Qt slots before widget deletion so daemon worker threads never hit freed C++ QObjects."""
+        if self._run_timer.isActive():
+            self._run_timer.stop()
         self._session.shutdown()
         for sig, slot in (
             (self._session.status_changed, self._on_status_changed),
@@ -1536,8 +1557,67 @@ class QCopilotDock(_BaseDockWidget):
             card.setVisible(False)
             card.deleteLater()
 
+    def _tick_active_run_timer(self) -> None:
+        if not self._session.is_running() or self._run_started_t0 <= 0.0:
+            if self._run_timer.isActive():
+                self._run_timer.stop()
+            return
+        el = int(max(0.0, time.monotonic() - self._run_started_t0))
+        mm, ss = divmod(el, 60)
+        hh, mm = divmod(mm, 60)
+        clock_s = f"{hh:02d}:{mm:02d}:{ss:02d}" if hh else f"{mm:02d}:{ss:02d}"
+        self._lbl_status.setText(f"{self._active_status_base} · ⏱ {clock_s}")
+
+    def _refresh_thread_token_badge(self, thread_id: str | None = None) -> None:
+        tid = thread_id or self._current_thread_id
+        u = self._thread_usage.get(tid)
+        if not u or (u.get("total_in", 0) == 0 and u.get("total_out", 0) == 0):
+            self._lbl_token_badge.setVisible(False)
+            return
+        ctx_t = int(u.get("context_tokens", 0) or 0)
+        tot_in = int(u.get("total_in", 0) or 0)
+        tot_out = int(u.get("total_out", 0) or 0)
+        tot_cached = int(u.get("total_cached", 0) or 0)
+        tot_sec = float(u.get("total_sec", 0.0) or 0.0)
+        turns = int(u.get("turns", 0) or 0)
+        est = bool(u.get("estimated", False))
+
+        tot_all = tot_in + tot_out
+        ctx_s = format_token_count(ctx_t, approx=est)
+        tot_s = format_token_count(tot_all, approx=est)
+        self._lbl_token_badge.setText(f"Ctx {ctx_s} · Σ {tot_s} tok")
+
+        if ctx_t >= 96_000:
+            color = "#DC2626"
+        elif ctx_t >= 48_000:
+            color = "#D97706"
+        else:
+            color = self._palette.text_muted
+        self._lbl_token_badge.setStyleSheet(f"color:{color};font-size:11px;font-weight:600;")
+
+        est_note = " (termasuk estimasi lokal)" if est else ""
+        tip = [
+            f"Ringkasan Token & Waktu Sesi ({turns} chat):",
+            f"• Context aktif terakhir: {ctx_t:,} token",
+            f"• Total Input sesi: {tot_in:,} token",
+            f"• Total Output sesi: {tot_out:,} token",
+            f"• Akumulasi sesi: {tot_all:,} token{est_note}",
+        ]
+        if tot_cached > 0:
+            tip.append(f"• Prompt Cache Hit: {tot_cached:,} token")
+        if tot_sec > 0:
+            tip.append(f"• Total waktu proses sesi: {format_duration(tot_sec)}")
+        if ctx_t >= 48_000:
+            tip.append("Tip: Context mulai besar — klik 'New Chat' untuk tugas baru agar hemat token.")
+        self._lbl_token_badge.setToolTip("\n".join(tip))
+        self._lbl_token_badge.setVisible(True)
+
     def _on_status_changed(self, _run_id: str, status_line: str) -> None:
-        self._lbl_status.setText(status_line)
+        self._active_status_base = status_line
+        if self._run_timer.isActive() and self._run_started_t0 > 0.0:
+            self._tick_active_run_timer()
+        else:
+            self._lbl_status.setText(status_line)
 
     def _on_token_received(self, run_id: str, delta: str) -> None:
         card = self._active_assistant_cards.get(run_id)
@@ -1557,7 +1637,11 @@ class QCopilotDock(_BaseDockWidget):
         self._active_tool_cards[tc_id] = tcard
         self._append_stream_widget(tcard)
         human_s = humanize_tool_call(tool_name, parsed, lang=self._last_prompt_lang)
-        self._lbl_status.setText(f"{human_s}...")
+        self._active_status_base = f"{human_s}..."
+        if self._run_timer.isActive():
+            self._tick_active_run_timer()
+        else:
+            self._lbl_status.setText(self._active_status_base)
 
     def _on_tool_finished(self, _run_id: str, tc_id: str, tool_name: str, result: object) -> None:
         tcard = self._active_tool_cards.get(tc_id)
@@ -1572,17 +1656,53 @@ class QCopilotDock(_BaseDockWidget):
         self._append_stream_widget(acard)
         human_s = humanize_tool_call(tool_name, parsed, lang=self._last_prompt_lang)
         prefix = "Menunggu izin" if self._last_prompt_lang == "id" else "Waiting for approval"
-        self._lbl_status.setText(f"{prefix}: {human_s}")
+        self._active_status_base = f"{prefix}: {human_s}"
+        if self._run_timer.isActive():
+            self._tick_active_run_timer()
+        else:
+            self._lbl_status.setText(self._active_status_base)
 
     def _on_question_needed(self, _run_id: str, tc_id: str, args: object) -> None:
         parsed = args if isinstance(args, dict) else {}
         qcard = AskUserQuestionCard(tc_id, parsed)
         qcard.answer_submitted.connect(self._session.submit_question_answer)
         self._append_stream_widget(qcard)
-        self._lbl_status.setText("Waiting for your answer...")
+        self._active_status_base = "Waiting for your answer..."
+        if self._run_timer.isActive():
+            self._tick_active_run_timer()
+        else:
+            self._lbl_status.setText(self._active_status_base)
 
     def _on_run_completed(self, run_id: str, status: str, final_text: str, stats: object) -> None:
+        if self._run_timer.isActive():
+            self._run_timer.stop()
         st_dict = stats if isinstance(stats, dict) else {}
+        if not st_dict.get("elapsed_sec") and self._run_started_t0 > 0.0:
+            st_dict["elapsed_sec"] = round(max(0.01, time.monotonic() - self._run_started_t0), 2)
+        self._run_started_t0 = 0.0
+
+        tid = str(st_dict.get("thread_id") or self._current_thread_id)
+        in_t = int(st_dict.get("input_tokens", 0) or 0)
+        out_t = int(st_dict.get("output_tokens", 0) or 0)
+        if in_t or out_t or st_dict.get("elapsed_sec"):
+            slot = self._thread_usage.setdefault(tid, {
+                "total_in": 0, "total_out": 0, "total_cached": 0,
+                "context_tokens": 0, "total_sec": 0.0, "turns": 0, "estimated": False,
+            })
+            slot["total_in"] += in_t
+            slot["total_out"] += out_t
+            slot["total_cached"] += int(st_dict.get("cached_tokens", 0) or 0)
+            if st_dict.get("context_tokens"):
+                slot["context_tokens"] = int(st_dict["context_tokens"])
+            elif in_t:
+                slot["context_tokens"] = in_t
+            slot["total_sec"] += float(st_dict.get("elapsed_sec", 0.0) or 0.0)
+            slot["turns"] += 1
+            if st_dict.get("tokens_estimated"):
+                slot["estimated"] = True
+        if tid == self._current_thread_id:
+            self._refresh_thread_token_badge(tid)
+
         chips = st_dict.get("next_actions") if isinstance(st_dict.get("next_actions"), list) else []
         card = self._active_assistant_cards.pop(run_id, None)
         if card is None and (final_text.strip() or chips):
@@ -1593,21 +1713,25 @@ class QCopilotDock(_BaseDockWidget):
         if card is not None:
             card.finalize_response(final_text, chips, status, st_dict)
         self._update_send_button_visual(False)
+        el_s = f" · {format_duration(float(st_dict.get('elapsed_sec', 0.0)))}" if st_dict.get("elapsed_sec") else ""
         if status == "done":
             s_used = int(st_dict.get("steps_used") or 0)
             s_max = int(st_dict.get("max_steps") or 0)
-            self._lbl_status.setText(f"Ready ({s_used}/{s_max} step)" if (s_used and s_max) else "Ready")
+            step_s = f" ({s_used}/{s_max} step)" if (s_used and s_max) else ""
+            self._lbl_status.setText(f"Ready{step_s}{el_s}")
         elif status == "step_limit_reached":
             s_used = int(st_dict.get("steps_used") or 0)
             s_max = int(st_dict.get("max_steps") or 0)
-            self._lbl_status.setText(f"Batas {s_used}/{s_max} step tercapai — klik chip untuk lanjut")
+            self._lbl_status.setText(f"Batas {s_used}/{s_max} step tercapai{el_s} — klik chip untuk lanjut")
         elif status == "incomplete":
-            self._lbl_status.setText("Belum selesai — eksekusi tool belum terverifikasi")
+            self._lbl_status.setText(f"Belum selesai{el_s} — eksekusi tool belum terverifikasi")
         else:
-            self._lbl_status.setText(f"Stopped ({status})")
+            self._lbl_status.setText(f"Stopped ({status}){el_s}")
         self.refresh_counts()
 
     def _on_error_occurred(self, _run_id: str, err_msg: str) -> None:
+        if self._run_timer.isActive():
+            self._run_timer.stop()
         ecard = AssistantMessageCard(self._palette)
         self._wire_card_quote_signals(ecard)
         ecard.set_markdown(f"**Connection / Execution Error**\n\n`{err_msg}`")

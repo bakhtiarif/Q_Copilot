@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.0.6
+version=1.0.7
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -28,6 +28,10 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
 changelog=
+    1.0.7
+    - Added Claude-style token and timing telemetry: SSE stream_options include_usage with local fallback estimator, prompt cache hit tracking, message timestamps, live tool execution stopwatches, status-bar elapsed timer, and per-thread context token badge
+    - Optimized token consumption: slimmed default always-active tools from 19 to 9 core tools with expanded intent routing across all 49 tools, compressed system prompt and output contract, deduplicated stale project contexts on prior turns, and tightened tool result compaction
+    - Hardened factual grounding harness: prohibited guessing administrative place names from raw coordinates or tile codes, enforced concise factual replies on direct load and UI actions across all effort levels, and enriched raster post-execution digest with dimensions, bands, and pixel size
     1.0.6
     - Fixed macOS PermissionError when pasting images from sandboxed clipboard managers (ClipBoardy, Paste, Maccy) by prioritizing in-memory clipboard and raw MIME pixel streams over restricted container file URLs, with safe OSError fallback handling
     1.0.5
