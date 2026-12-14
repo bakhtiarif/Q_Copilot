@@ -17,9 +17,9 @@ about=
 
     Acknowledgments: Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review. Spatial quality-control rules and scoring policies in the topology audit tools are adapted with appreciation from GeoQC by Ananda Gunawan (MIT License): https://github.com/nandaisnanda/GeoQC
 
-homepage=https://github.com/bakhtiargithub/Q_Copilot
-repository=https://github.com/bakhtiargithub/Q_Copilot
-tracker=https://github.com/bakhtiargithub/Q_Copilot/issues
+homepage=https://github.com/bakhtiarif/Q_Copilot
+repository=https://github.com/bakhtiarif/Q_Copilot
+tracker=https://github.com/bakhtiarif/Q_Copilot/issues
 icon=icons/logo.png
 experimental=False
 deprecated=False
