@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with GeoQC topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.0.3
+version=1.0.4
 author=bakhtiargithub
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -29,9 +29,11 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
 changelog=
-    1.0.3
+    1.0.4
     - Security and Stability Hardening: removed dynamic code execution tool in favor of fully structured PyQGIS and Processing tools (eliminating SIGSEGV risk in QgsLayerTreeGroup::removeChildNode) and added sip.isdeleted() plus canvas render quiescence guards in cartographic layer-tree helpers
-    - Official QGIS Repository Compliance: rebranded package to Q-Copilot (q_copilot), removed all string-obfuscation patterns, and resolved all Bandit (B110) and Flake8 (E741, F401) scanner findings
+    - Official QGIS Repository Compliance: removed all string-obfuscation patterns, updated NOTICE.md, and verified zero Bandit, detect-secrets, and Flake8 scanner findings
+    1.0.3
+    - Rebranded package to Q-Copilot (q_copilot) and resolved all Bandit (B110) and Flake8 (E741, F401) repository scanner findings
     1.0.2
     - Stability and Anti-Crash Overhaul: eliminated dual-libgeos Shapely ABI crashes in favor of native C++ QgsGeometry + QgsSpatialIndex, isolated QgsProcessingContext ownership, added map-canvas render quiescence guards, 35ms streaming token coalescer, NoGeometry attribute scans, and off-main-thread HTTP pre-fetching
     - OGC Standards Hardening: QgsDataSourceUri pagination and axis-order compliance for OGC API - Features (OAPIF) and WFS, WMTS TileMatrixSet and WMS 1.3.0 parameter preservation, presigned Cloud-Optimized GeoTIFF (/vsicurl/) detection on STAC, bounded OGC SensorThings API extent/featureLimit, and full OGC GeoPackage 1.4 core table verification
