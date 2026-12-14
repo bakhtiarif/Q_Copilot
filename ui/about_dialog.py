@@ -114,7 +114,7 @@ class AboutDialog(QDialog):
         lines.append(
             f"<span style='color:{pal.text_muted}; font-size:11px;'>"
             "Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review.<br>"
-            "GeoQC rules &amp; Indonesian presets adapted from GeoQC (MIT License, Ananda Gunawan)."
+            "Spatial topology audit rules adapted from GeoQC (MIT License, Ananda Gunawan)."
             "</span>"
         )
 

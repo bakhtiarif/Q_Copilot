@@ -17,10 +17,9 @@ the License, or (at your option) any later version (`GPL-2.0-or-later`)** (see `
   configured by the user in **API Profiles**. Database and service credentials saved in QGIS remain
   managed natively by `QgsAuthManager` (`authcfg`) and are never exposed to external LLM providers.
 
-## Open-Source Attribution (`GeoQC` Spatial Quality Rules & Indonesian Presets)
+## Open-Source Attribution (`GeoQC` Spatial Quality Rules)
 - `tools/geoqc_tools.py` adapts spatial quality-control rules, size-normalized scoring policies,
-  Indonesian geospatial presets (`batas-administrasi`, `bidang-tanah`, `kawasan-hutan`, `jalan`,
-  `konsesi-kawasan-hutan`), and non-destructive geometry/road repair semantics from **GeoQC**
+  and non-destructive geometry/network repair semantics from **GeoQC**
   (`https://github.com/nandaisnanda/GeoQC`, PyPI `geoqc` v0.2.0):
   - **Copyright (c) 2026 Ananda Gunawan** — distributed under the **MIT License**:
     Permission is hereby granted, free of charge, to any person obtaining a copy of this software and

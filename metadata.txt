@@ -3,7 +3,7 @@ name=Q-Copilot
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
-description=Multi-provider geospatial AI copilot for QGIS with GeoQC topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
+description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
 version=1.0.6
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
@@ -11,12 +11,11 @@ about=
     Q-Copilot is a clean-room, open-source multi-provider geospatial AI copilot built natively for QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, requiring zero external pip dependencies.
 
     - Multi-Provider AI and Image Vision: Connect directly to OpenRouter, Google Gemini (OpenAI-compatible), OpenAI, or local Ollama, LM Studio, and vLLM gateways with zero intermediary cloud relay or telemetry.
-    - Native GeoQC Spatial Quality and Topology Suite: In-process geometry, polygon-coverage, CRS/datum, and road-network auditing with size-normalized quality scoring (0-100), 5 built-in Indonesian presets (batas-administrasi, bidang-tanah, kawasan-hutan, jalan, konsesi-kawasan-hutan), pinpointing QC_Issues layers, non-destructive safe repair, and standalone HTML reports.
     - Gold-Standard Spatial Harness: Automatic local UTM and multi-zone Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP area-weighted spatial aggregation, DE-9IM predicate enforcement, ColorBrewer 2.0 cartography compiler, automatic cartographic layer ordering (Point -> Line -> Polygon -> Raster -> Basemap), Symbolic Cartographic QA, and OGC GeoPackage + SLD + ISO 19157-1 lineage export.
     - Connected Folders and Layers Panel Drag-and-Drop: Drag layers or groups directly from the QGIS Layers panel into prompts, and mount local workspace folders (Read-Only or Read and Write) with Windows NTFS file-lock protection.
     - QGIS Browser Connections Bridge: Auto-discovers saved QGIS Browser connections (PostgreSQL/PostGIS, MS SQL Server, Oracle, SpatiaLite, WMS/WMTS, WFS/OGC API-Features, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, and OGC SensorThings) with per-connection governance and zero credential exposure via QgsAuthManager.
 
-    Acknowledgments: Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review. Spatial quality-control rules, size-normalized scoring policies, and Indonesian domain presets in the GeoQC suite are adapted with appreciation from GeoQC by Ananda Gunawan (MIT License): https://github.com/nandaisnanda/GeoQC
+    Acknowledgments: Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review. Spatial quality-control rules and scoring policies in the topology audit tools are adapted with appreciation from GeoQC by Ananda Gunawan (MIT License): https://github.com/nandaisnanda/GeoQC
 
 homepage=https://github.com/bakhtiargithub/Q_Copilot
 repository=https://github.com/bakhtiargithub/Q_Copilot
@@ -44,7 +43,7 @@ changelog=
     - OGC Standards Hardening: QgsDataSourceUri pagination and axis-order compliance for OGC API - Features (OAPIF) and WFS, WMTS TileMatrixSet and WMS 1.3.0 parameter preservation, presigned Cloud-Optimized GeoTIFF (/vsicurl/) detection on STAC, bounded OGC SensorThings API extent/featureLimit, and full OGC GeoPackage 1.4 core table verification
     1.0.1
     - Resolved all Bandit security scan findings (strict owner-only file permissions, Qt QDomDocument XML parsing, TLS 1.2+ enforcement, and structured exception diagnostics)
-    - Added native GeoQC Spatial Quality and Topology Suite (5 Indonesian presets, non-destructive safe/coverage/road repair, folder CRS scanner, and HTML reports)
+    - Added spatial topology auditing, non-destructive geometry repair, folder CRS scanner, and HTML reports
     - Added CopyAction drag-and-drop from QGIS Layers panel into prompt cursor and activity-only process cards
     1.0.0
     - Clean-room cross-platform release for Windows, macOS, and Linux (QGIS 3.28-4.99, Qt5 and Qt6, zero external pip dependencies)
