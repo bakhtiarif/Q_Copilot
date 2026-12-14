@@ -351,7 +351,7 @@ _MAX_ATTACHED_IMAGES = 4
 
 
 def _extract_image_file_urls(mime_data: Any) -> list[str]:
-    """Extracts existing local image file paths from a Qt `QMimeData` with URLs."""
+    """Extracts readable local image file paths from a Qt `QMimeData` with URLs."""
     if mime_data is None or not hasattr(mime_data, "hasUrls") or not mime_data.hasUrls():
         return []
     out: list[str] = []
@@ -360,24 +360,48 @@ def _extract_image_file_urls(mime_data: Any) -> list[str]:
             if url is None or not url.isLocalFile():
                 continue
             local = str(url.toLocalFile() or "").strip()
-            if local and os.path.isfile(local) and os.path.splitext(local)[1].lower() in _IMAGE_FILE_EXTS:
-                out.append(local)
+            if not local or os.path.splitext(local)[1].lower() not in _IMAGE_FILE_EXTS:
+                continue
+            try:
+                if os.path.isfile(local) and os.access(local, os.R_OK):
+                    out.append(local)
+            except OSError as exc:
+                _LOG.debug("Sandboxed clipboard file URL not directly readable (%s): %s", local, exc)
     except Exception as exc:
         _LOG.debug("Failed reading image URLs from mimeData: %s", exc)
     return out
 
 
 def _image_from_mime_data(source: Any) -> QImage | None:
-    """Extracts a valid `QImage` from `QMimeData` or the active system clipboard (Qt5 & Qt6)."""
-    if source is not None and hasattr(source, "hasImage") and source.hasImage():
-        try:
-            raw = source.imageData()
-            if isinstance(raw, QImage) and not raw.isNull():
-                return raw
-            if isinstance(raw, QPixmap) and not raw.isNull():
-                return raw.toImage()
-        except Exception as exc:
-            _LOG.debug("mimeData.imageData() fallback to clipboard: %s", exc)
+    """Extracts an in-memory `QImage` from `QMimeData`, raw image MIME bytes, or system clipboard (Qt5 & Qt6)."""
+    if source is not None:
+        if hasattr(source, "hasImage") and source.hasImage():
+            try:
+                raw = source.imageData()
+                if isinstance(raw, QImage) and not raw.isNull():
+                    return raw
+                if isinstance(raw, QPixmap) and not raw.isNull():
+                    return raw.toImage()
+            except Exception as exc:
+                _LOG.debug("mimeData.imageData() fallback: %s", exc)
+
+        if hasattr(source, "formats") and hasattr(source, "data"):
+            try:
+                fmts = [str(f) for f in (source.formats() or [])]
+                candidates = [
+                    f for f in fmts
+                    if f.lower().startswith("image/")
+                    or f.lower() in ("public.png", "public.tiff", "public.jpeg", "application/x-qt-image")
+                ]
+                for fmt in candidates:
+                    qba = source.data(fmt)
+                    if qba is not None and not qba.isEmpty():
+                        decoded = QImage.fromData(bytes(qba))
+                        if decoded is not None and not decoded.isNull():
+                            return decoded
+            except Exception as exc:
+                _LOG.debug("Raw MIME image bytes decode fallback: %s", exc)
+
     cb = QGuiApplication.clipboard()
     if cb is not None:
         img = cb.image()
@@ -442,19 +466,22 @@ class ComposerTextEdit(QPlainTextEdit):
         self.setMaximumHeight(130)
 
     def _try_handle_image_mime(self, source: Any) -> bool:
-        """Returns True if `source` contained an image or local image file(s) and was handled."""
-        if source is None:
-            return False
-        img_paths = _extract_image_file_urls(source)
-        if img_paths and callable(self._on_image_files):
-            self._on_image_files(img_paths)
-            return True
-        if hasattr(source, "hasImage") and source.hasImage():
-            img = _image_from_mime_data(source)
-            if img is not None and not img.isNull():
-                b64, w, h = _qimage_to_resized_png_b64(img)
-                if b64:
-                    self._on_paste_image(b64, "", w, h)
+        """
+        Returns True if `source` contained in-memory image data or readable local image file(s).
+        Prioritizes in-memory clipboard/MIME pixels FIRST so macOS sandboxed clipboard managers
+        (e.g. ClipBoardy, Paste, Maccy) never trigger TCC `PermissionError` on their container URLs.
+        """
+        img = _image_from_mime_data(source)
+        if img is not None and not img.isNull():
+            b64, w, h = _qimage_to_resized_png_b64(img)
+            if b64:
+                self._on_paste_image(b64, "", w, h)
+                return True
+        if source is not None:
+            img_paths = _extract_image_file_urls(source)
+            if img_paths and callable(self._on_image_files):
+                attached = self._on_image_files(img_paths)
+                if attached:
                     return True
         return False
 
@@ -489,6 +516,8 @@ class ComposerTextEdit(QPlainTextEdit):
             if has_qgis_layer_tree_mime(source):
                 return True
             if hasattr(source, "hasImage") and source.hasImage():
+                return True
+            if _image_from_mime_data(source) is not None:
                 return True
             if _extract_image_file_urls(source):
                 return True
@@ -1221,24 +1250,41 @@ class QCopilotDock(_BaseDockWidget):
                 else f"Image attached: {disp_name}{dim_txt}"
             )
 
-    def _attach_image_files(self, paths: list[str]) -> None:
+    def _attach_image_files(self, paths: list[str]) -> int:
+        attached = 0
+        blocked_sandbox = False
         for p in paths[:_MAX_ATTACHED_IMAGES]:
-            if not p or not os.path.isfile(p):
+            if not p:
                 continue
             bname = os.path.basename(p)
-            img = QImage(p)
-            if not img.isNull():
-                b64, w, h = _qimage_to_resized_png_b64(img)
-                if b64:
-                    self._attach_pasted_png(b64, name=bname, width=w, height=h)
+            try:
+                if not os.path.isfile(p):
                     continue
-            size_b = os.path.getsize(p)
-            mime, _ = mimetypes.guess_type(p)
-            mime = mime or "image/png"
-            if mime.startswith("image/") and size_b <= 6 * 1024 * 1024:
-                with open(p, "rb") as fh:
-                    b64_raw = base64.b64encode(fh.read()).decode("ascii")
-                self._attach_pasted_png(b64_raw, name=bname)
+                img = QImage(p)
+                if not img.isNull():
+                    b64, w, h = _qimage_to_resized_png_b64(img)
+                    if b64:
+                        self._attach_pasted_png(b64, name=bname, width=w, height=h)
+                        attached += 1
+                        continue
+                size_b = os.path.getsize(p)
+                mime, _ = mimetypes.guess_type(p)
+                mime = mime or "image/png"
+                if mime.startswith("image/") and size_b <= 6 * 1024 * 1024:
+                    with open(p, "rb") as fh:
+                        b64_raw = base64.b64encode(fh.read()).decode("ascii")
+                    self._attach_pasted_png(b64_raw, name=bname)
+                    attached += 1
+            except OSError as exc:
+                blocked_sandbox = True
+                _LOG.debug("Cannot read sandboxed image path %s: %s", p, exc)
+        if attached == 0 and blocked_sandbox:
+            self._lbl_status.setText(
+                "Akses file container clipboard dibatasi macOS — salin gambar langsung (Copy Image / Screenshot)"
+                if self._last_prompt_lang == "id"
+                else "macOS blocked sandboxed clipboard file — use Copy Image or Screenshot directly"
+            )
+        return attached
 
     def _pick_local_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
