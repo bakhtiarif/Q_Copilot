@@ -29,7 +29,7 @@ license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
 changelog=
     1.0.7
-    - Added Claude-style token and timing telemetry: SSE stream_options include_usage with local fallback estimator, prompt cache hit tracking, message timestamps, live tool execution stopwatches, status-bar elapsed timer, and per-thread context token badge
+    - Added token and timing style telemetry: SSE stream_options include_usage with local fallback estimator, prompt cache hit tracking, message timestamps, live tool execution stopwatches, status-bar elapsed timer, and per-thread context token badge
     - Optimized token consumption: slimmed default always-active tools from 19 to 9 core tools with expanded intent routing across all 49 tools, compressed system prompt and output contract, deduplicated stale project contexts on prior turns, and tightened tool result compaction
     - Hardened factual grounding harness: prohibited guessing administrative place names from raw coordinates or tile codes, enforced concise factual replies on direct load and UI actions across all effort levels, and enriched raster post-execution digest with dimensions, bands, and pixel size
     1.0.6
