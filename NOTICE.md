@@ -1,7 +1,8 @@
 # License & Clean-Room Authorship Notice
 
 **Q-Copilot (`q_copilot`)**
-Copyright (C) 2026 Q-Copilot Contributors.
+Copyright (C) 2026 Bakhtiar Arif.
+Authored and maintained by Bakhtiar Arif, developed with AI-assisted engineering and human geospatial review.
 
 This program is free software: you can redistribute it and/or modify it under the terms of the
 **GNU General Public License as published by the Free Software Foundation, either version 2 of

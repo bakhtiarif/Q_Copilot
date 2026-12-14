@@ -308,6 +308,10 @@ def make_vector_icon(kind: str, color_hex: str = "#14B8A6", size: int = 18) -> Q
         p.lineTo(s * 0.18, s * 0.26)
         p.closeSubpath()
         painter.drawPath(p)
+    elif k == "info":
+        painter.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68))
+        painter.drawLine(QPointF(s * 0.50, s * 0.45), QPointF(s * 0.50, s * 0.70))
+        painter.drawPoint(QPointF(s * 0.50, s * 0.31))
     else:  # globe / copilot compass
         painter.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68))
         painter.drawLine(QPointF(s * 0.16, s * 0.50), QPointF(s * 0.84, s * 0.50))

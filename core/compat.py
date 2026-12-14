@@ -965,3 +965,37 @@ def open_url_with_qgis_net(
 
     opener = urllib.request.build_opener(*handlers)
     return opener.open(req, timeout=timeout)
+
+
+_PLUGIN_META_CACHE: dict[str, str] | None = None
+
+
+def get_plugin_metadata(force_reload: bool = False) -> dict[str, str]:
+    """Reads `[general]` entries from the plugin's `metadata.txt` (single source of truth for version & links)."""
+    global _PLUGIN_META_CACHE
+    if _PLUGIN_META_CACHE is not None and not force_reload:
+        return dict(_PLUGIN_META_CACHE)
+
+    import configparser
+
+    meta: dict[str, str] = {
+        "name": "Q-Copilot",
+        "version": "",
+        "author": "Bakhtiar Arif",
+        "license": "GPL-2.0-or-later",
+        "qgisMinimumVersion": "3.28",
+        "qgisMaximumVersion": "4.99",
+    }
+    meta_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "metadata.txt")
+    if os.path.isfile(meta_path):
+        try:
+            cp = configparser.ConfigParser()
+            cp.optionxform = str
+            cp.read(meta_path, encoding="utf-8")
+            if cp.has_section("general"):
+                for k, v in cp.items("general"):
+                    meta[k] = v.strip()
+        except Exception as exc:
+            logging.getLogger("q_copilot").debug("Failed reading metadata.txt: %s", exc)
+    _PLUGIN_META_CACHE = dict(meta)
+    return dict(meta)

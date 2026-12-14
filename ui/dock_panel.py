@@ -28,8 +28,8 @@ from typing import Any
 
 _LOG = logging.getLogger("q_copilot")
 
-from qgis.PyQt.QtCore import QBuffer, QIODevice, QTimer, Qt
-from qgis.PyQt.QtGui import QGuiApplication, QIcon, QKeyEvent, QKeySequence
+from qgis.PyQt.QtCore import QBuffer, QIODevice, QSize, QTimer, Qt
+from qgis.PyQt.QtGui import QGuiApplication, QIcon, QImage, QKeyEvent, QKeySequence, QPixmap
 try:
     from qgis.PyQt.QtGui import QAction
 except ImportError:
@@ -57,7 +57,7 @@ except Exception:
     from qgis.PyQt.QtWidgets import QDockWidget as _BaseDockWidget
 
 from ..core.checkpoints import CheckpointManager
-from ..core.compat import exec_dialog, is_raster_layer, is_vector_layer, qt_enum
+from ..core.compat import exec_dialog, get_plugin_metadata, is_raster_layer, is_vector_layer, qt_enum
 from ..core.connected_folders import ConnectedFolderStore
 from ..core.connected_sources import ConnectedSourceStore
 from ..core.output_guard import detect_prompt_language, humanize_tool_call
@@ -345,8 +345,78 @@ def _drop_event_pos(event: Any) -> Any:
     return event.pos()
 
 
+_IMAGE_FILE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+_MAX_PASTED_IMAGE_DIM = 1600
+_MAX_ATTACHED_IMAGES = 4
+
+
+def _extract_image_file_urls(mime_data: Any) -> list[str]:
+    """Extracts existing local image file paths from a Qt `QMimeData` with URLs."""
+    if mime_data is None or not hasattr(mime_data, "hasUrls") or not mime_data.hasUrls():
+        return []
+    out: list[str] = []
+    try:
+        for url in mime_data.urls():
+            if url is None or not url.isLocalFile():
+                continue
+            local = str(url.toLocalFile() or "").strip()
+            if local and os.path.isfile(local) and os.path.splitext(local)[1].lower() in _IMAGE_FILE_EXTS:
+                out.append(local)
+    except Exception as exc:
+        _LOG.debug("Failed reading image URLs from mimeData: %s", exc)
+    return out
+
+
+def _image_from_mime_data(source: Any) -> QImage | None:
+    """Extracts a valid `QImage` from `QMimeData` or the active system clipboard (Qt5 & Qt6)."""
+    if source is not None and hasattr(source, "hasImage") and source.hasImage():
+        try:
+            raw = source.imageData()
+            if isinstance(raw, QImage) and not raw.isNull():
+                return raw
+            if isinstance(raw, QPixmap) and not raw.isNull():
+                return raw.toImage()
+        except Exception as exc:
+            _LOG.debug("mimeData.imageData() fallback to clipboard: %s", exc)
+    cb = QGuiApplication.clipboard()
+    if cb is not None:
+        img = cb.image()
+        if img is not None and not img.isNull():
+            return img
+        pm = cb.pixmap()
+        if pm is not None and not pm.isNull():
+            img2 = pm.toImage()
+            if not img2.isNull():
+                return img2
+    return None
+
+
+def _qimage_to_resized_png_b64(img: QImage, max_dim: int = _MAX_PASTED_IMAGE_DIM) -> tuple[str, int, int]:
+    """Scales oversized images smoothly to `max_dim` and encodes to base64 PNG."""
+    if img is None or img.isNull():
+        return ("", 0, 0)
+    work = img
+    w, h = int(work.width()), int(work.height())
+    if max(w, h) > max_dim:
+        keep_ar = qt_enum(Qt, "AspectRatioMode.KeepAspectRatio", "KeepAspectRatio")
+        smooth = qt_enum(Qt, "TransformationMode.SmoothTransformation", "SmoothTransformation")
+        if keep_ar is not None and smooth is not None:
+            work = work.scaled(max_dim, max_dim, keep_ar, smooth)
+        else:
+            work = work.scaled(max_dim, max_dim)
+        w, h = int(work.width()), int(work.height())
+    buf = QBuffer()
+    write_only = qt_enum(QIODevice, "OpenModeFlag.WriteOnly", "WriteOnly")
+    if write_only is not None and buf.open(write_only):
+        work.save(buf, "PNG")
+        b64 = bytes(buf.data().toBase64()).decode("ascii")
+        buf.close()
+        return (b64, w, h)
+    return ("", 0, 0)
+
+
 class ComposerTextEdit(QPlainTextEdit):
-    """Multi-line chat composer supporting `Enter` to send, `@` layer popup, image paste, and QGIS `Layers` drag-and-drop."""
+    """Multi-line chat composer supporting `Enter` to send, `@` layer popup, image paste/drop, and QGIS `Layers` drag-and-drop."""
 
     def __init__(
         self,
@@ -355,6 +425,7 @@ class ComposerTextEdit(QPlainTextEdit):
         on_paste_image,
         on_layer_drop=None,
         on_drag_hover=None,
+        on_image_files=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -365,9 +436,27 @@ class ComposerTextEdit(QPlainTextEdit):
         self._on_paste_image = on_paste_image
         self._on_layer_drop = on_layer_drop
         self._on_drag_hover = on_drag_hover
+        self._on_image_files = on_image_files
         self.setPlaceholderText("")
         self.setMinimumHeight(58)
         self.setMaximumHeight(130)
+
+    def _try_handle_image_mime(self, source: Any) -> bool:
+        """Returns True if `source` contained an image or local image file(s) and was handled."""
+        if source is None:
+            return False
+        img_paths = _extract_image_file_urls(source)
+        if img_paths and callable(self._on_image_files):
+            self._on_image_files(img_paths)
+            return True
+        if hasattr(source, "hasImage") and source.hasImage():
+            img = _image_from_mime_data(source)
+            if img is not None and not img.isNull():
+                b64, w, h = _qimage_to_resized_png_b64(img)
+                if b64:
+                    self._on_paste_image(b64, "", w, h)
+                    return True
+        return False
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
         key = event.key()
@@ -383,16 +472,39 @@ class ComposerTextEdit(QPlainTextEdit):
                 self._on_send()
                 return
 
+        paste_key = qt_enum(QKeySequence, "StandardKey.Paste", "Paste")
+        if paste_key is not None and event.matches(paste_key):
+            cb = QGuiApplication.clipboard()
+            md = cb.mimeData() if cb is not None else None
+            if self._try_handle_image_mime(md):
+                event.accept()
+                return
+
         super().keyPressEvent(event)
         if event.text() == "@":
             QTimer.singleShot(0, self._on_at_trigger)
+
+    def canInsertFromMimeData(self, source) -> bool:  # type: ignore[override]
+        if source is not None:
+            if has_qgis_layer_tree_mime(source):
+                return True
+            if hasattr(source, "hasImage") and source.hasImage():
+                return True
+            if _extract_image_file_urls(source):
+                return True
+        return super().canInsertFromMimeData(source)
 
     def dragEnterEvent(self, event) -> None:  # type: ignore[override]
         md = event.mimeData() if event is not None else None
         if has_qgis_layer_tree_mime(md):
             _accept_copy_drop_only(event)
             if callable(self._on_drag_hover):
-                self._on_drag_hover(True)
+                self._on_drag_hover(True, "layer")
+            return
+        if _extract_image_file_urls(md):
+            _accept_copy_drop_only(event)
+            if callable(self._on_drag_hover):
+                self._on_drag_hover(True, "image")
             return
         if md is not None and md.hasText() and not md.hasUrls():
             super().dragEnterEvent(event)
@@ -409,6 +521,9 @@ class ComposerTextEdit(QPlainTextEdit):
             except Exception:
                 logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 412)
             return
+        if _extract_image_file_urls(md):
+            _accept_copy_drop_only(event)
+            return
         if md is not None and md.hasText() and not md.hasUrls():
             super().dragMoveEvent(event)
             return
@@ -416,12 +531,12 @@ class ComposerTextEdit(QPlainTextEdit):
 
     def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
         if callable(self._on_drag_hover):
-            self._on_drag_hover(False)
+            self._on_drag_hover(False, "")
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # type: ignore[override]
         if callable(self._on_drag_hover):
-            self._on_drag_hover(False)
+            self._on_drag_hover(False, "")
         md = event.mimeData() if event is not None else None
         if has_qgis_layer_tree_mime(md):
             _accept_copy_drop_only(event)
@@ -434,6 +549,12 @@ class ComposerTextEdit(QPlainTextEdit):
             if callable(self._on_layer_drop):
                 self._on_layer_drop(md, drop_offset)
             return
+        img_paths = _extract_image_file_urls(md)
+        if img_paths:
+            _accept_copy_drop_only(event)
+            if callable(self._on_image_files):
+                self._on_image_files(img_paths)
+            return
         if md is not None and md.hasText() and not md.hasUrls():
             super().dropEvent(event)
             return
@@ -444,19 +565,8 @@ class ComposerTextEdit(QPlainTextEdit):
             if callable(self._on_layer_drop):
                 self._on_layer_drop(source, None)
             return
-        if source is not None and source.hasImage():
-            cb = QGuiApplication.clipboard()
-            img = cb.image() if cb is not None else None
-            if img is not None and not img.isNull():
-                buf = QBuffer()
-                write_only = qt_enum(QIODevice, "OpenModeFlag.WriteOnly", "WriteOnly")
-                if write_only is not None and buf.open(write_only):
-                    img.save(buf, "PNG")
-                    b64 = bytes(buf.data().toBase64()).decode("ascii")
-                    buf.close()
-                    if b64:
-                        self._on_paste_image(b64)
-                        return
+        if self._try_handle_image_mime(source):
+            return
         super().insertFromMimeData(source)
 
 
@@ -470,7 +580,8 @@ class QCopilotDock(_BaseDockWidget):
         registry: ToolRegistry,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__("Q-Copilot", parent)
+        ver = get_plugin_metadata().get("version") or ""
+        super().__init__(f"Q-Copilot v{ver}" if ver else "Q-Copilot", parent)
         self.setObjectName("QCopilotDock")
         self.setAcceptDrops(True)
         self._iface = iface
@@ -594,6 +705,7 @@ class QCopilotDock(_BaseDockWidget):
             on_paste_image=self._attach_pasted_png,
             on_layer_drop=self._handle_dropped_qgis_layers,
             on_drag_hover=self._set_layer_drag_highlight,
+            on_image_files=self._attach_image_files,
             parent=self._composer_card,
         )
         c_lay.addWidget(self._input)
@@ -642,16 +754,23 @@ class QCopilotDock(_BaseDockWidget):
         composer_outer.addWidget(self._composer_card)
         main_lay.addLayout(composer_outer)
 
-    def _set_layer_drag_highlight(self, active: bool) -> None:
+    def _set_layer_drag_highlight(self, active: bool, kind: str = "layer") -> None:
         if active:
             self._composer_card.setStyleSheet(
                 f"QFrame#ComposerCard {{ border: 2px solid {self._palette.accent}; border-radius: 10px; }}"
             )
-            msg = (
-                "Lepaskan untuk menyisipkan @layer ke kalimat & menambah chip"
-                if self._last_prompt_lang == "id"
-                else "Drop to insert @layer at cursor & attach chip"
-            )
+            if kind == "image":
+                msg = (
+                    "Lepaskan untuk melampirkan gambar ke prompt"
+                    if self._last_prompt_lang == "id"
+                    else "Drop to attach image to prompt"
+                )
+            else:
+                msg = (
+                    "Lepaskan untuk menyisipkan @layer ke kalimat & menambah chip"
+                    if self._last_prompt_lang == "id"
+                    else "Drop to insert @layer at cursor & attach chip"
+                )
             self._lbl_status.setText(msg)
         else:
             self._composer_card.setStyleSheet("")
@@ -662,27 +781,36 @@ class QCopilotDock(_BaseDockWidget):
         md = event.mimeData() if event is not None else None
         if has_qgis_layer_tree_mime(md):
             _accept_copy_drop_only(event)
-            self._set_layer_drag_highlight(True)
+            self._set_layer_drag_highlight(True, "layer")
+            return
+        if _extract_image_file_urls(md):
+            _accept_copy_drop_only(event)
+            self._set_layer_drag_highlight(True, "image")
             return
         event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # type: ignore[override]
         md = event.mimeData() if event is not None else None
-        if has_qgis_layer_tree_mime(md):
+        if has_qgis_layer_tree_mime(md) or _extract_image_file_urls(md):
             _accept_copy_drop_only(event)
             return
         event.ignore()
 
     def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
-        self._set_layer_drag_highlight(False)
+        self._set_layer_drag_highlight(False, "")
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # type: ignore[override]
-        self._set_layer_drag_highlight(False)
+        self._set_layer_drag_highlight(False, "")
         md = event.mimeData() if event is not None else None
         if has_qgis_layer_tree_mime(md):
             _accept_copy_drop_only(event)
             self._handle_dropped_qgis_layers(md, None)
+            return
+        img_paths = _extract_image_file_urls(md)
+        if img_paths:
+            _accept_copy_drop_only(event)
+            self._attach_image_files(img_paths)
             return
         event.ignore()
 
@@ -734,16 +862,28 @@ class QCopilotDock(_BaseDockWidget):
         align_center = qt_enum(Qt, "AlignmentFlag.AlignCenter", "AlignCenter")
 
         logo_lbl = QLabel(hero)
-        icon_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "icons", "icon_64.png")
-        if os.path.isfile(icon_path):
-            logo_lbl.setPixmap(QIcon(icon_path).pixmap(48, 48))
+        plugin_root = os.path.dirname(os.path.dirname(__file__))
+        logo_icon: QIcon | None = None
+        for cand in ("logo.png", "icon_64.png"):
+            p = os.path.join(plugin_root, "icons", cand)
+            if os.path.isfile(p):
+                logo_icon = QIcon(p)
+                break
+        if logo_icon is not None:
+            logo_lbl.setPixmap(logo_icon.pixmap(48, 48))
         else:
             logo_lbl.setPixmap(make_vector_icon("globe", self._palette.accent, 44).pixmap(44, 44))
         if align_center is not None:
             logo_lbl.setAlignment(align_center)
         h_lay.addWidget(logo_lbl)
 
-        title = QLabel("<b style='font-size:16px;'>Q-Copilot</b>", hero)
+        ver = get_plugin_metadata().get("version") or ""
+        ver_html = (
+            f" <span style='color:{self._palette.text_muted}; font-size:11px; font-weight:normal;'>v{ver}</span>"
+            if ver
+            else ""
+        )
+        title = QLabel(f"<b style='font-size:16px;'>Q-Copilot</b>{ver_html}", hero)
         if align_center is not None:
             title.setAlignment(align_center)
         h_lay.addWidget(title)
@@ -947,6 +1087,9 @@ class QCopilotDock(_BaseDockWidget):
         act_file = menu.addAction("Add Files or Images...")
         act_file.triggered.connect(self._pick_local_files)
 
+        act_paste_img = menu.addAction("Paste Image from Clipboard")
+        act_paste_img.triggered.connect(self._paste_image_from_clipboard)
+
         layer_menu = menu.addMenu("Attach QGIS Project Layer")
         ctx = collect_live_project_context()
         layers = ctx.get("layers") or []
@@ -1030,15 +1173,72 @@ class QCopilotDock(_BaseDockWidget):
         })
         self._render_attachment_chips()
 
-    def _attach_pasted_png(self, b64_png: str) -> None:
-        idx = sum(1 for a in self._attachments if str(a.get("mime", "")).startswith("image/")) + 1
-        self._attachments.append({
+    def _paste_image_from_clipboard(self) -> None:
+        cb = QGuiApplication.clipboard()
+        md = cb.mimeData() if cb is not None else None
+        if self._input._try_handle_image_mime(md):
+            self._input.setFocus()
+            return
+        self._lbl_status.setText(
+            "Clipboard tidak berisi gambar"
+            if self._last_prompt_lang == "id"
+            else "No image found in clipboard"
+        )
+
+    def _attach_pasted_png(self, b64_png: str, name: str = "", width: int = 0, height: int = 0) -> None:
+        img_count = sum(1 for a in self._attachments if str(a.get("mime", "")).startswith("image/"))
+        if img_count >= _MAX_ATTACHED_IMAGES:
+            self._lbl_status.setText(
+                f"Maksimal {_MAX_ATTACHED_IMAGES} gambar per prompt"
+                if self._last_prompt_lang == "id"
+                else f"Maximum {_MAX_ATTACHED_IMAGES} images per prompt"
+            )
+            return
+        disp_name = name or f"Clipboard_Image_{img_count + 1}.png"
+        item: dict[str, Any] = {
             "kind": "image",
-            "name": f"Clipboard_Image_{idx}.png",
+            "name": disp_name,
             "mime": "image/png",
             "data_base64": b64_png,
-        })
+        }
+        if width and height:
+            item["width"] = int(width)
+            item["height"] = int(height)
+        self._attachments.append(item)
         self._render_attachment_chips()
+        prof = self._settings.active_profile()
+        dim_txt = f" ({width}x{height})" if (width and height) else ""
+        if prof is not None and not prof.supports_vision:
+            self._lbl_status.setText(
+                f"Gambar dilampirkan: {disp_name}{dim_txt} — aktifkan 'Image Vision' di atas agar AI bisa membacanya"
+                if self._last_prompt_lang == "id"
+                else f"Image attached: {disp_name}{dim_txt} — enable 'Image Vision' above so the model can see it"
+            )
+        else:
+            self._lbl_status.setText(
+                f"Gambar dilampirkan: {disp_name}{dim_txt}"
+                if self._last_prompt_lang == "id"
+                else f"Image attached: {disp_name}{dim_txt}"
+            )
+
+    def _attach_image_files(self, paths: list[str]) -> None:
+        for p in paths[:_MAX_ATTACHED_IMAGES]:
+            if not p or not os.path.isfile(p):
+                continue
+            bname = os.path.basename(p)
+            img = QImage(p)
+            if not img.isNull():
+                b64, w, h = _qimage_to_resized_png_b64(img)
+                if b64:
+                    self._attach_pasted_png(b64, name=bname, width=w, height=h)
+                    continue
+            size_b = os.path.getsize(p)
+            mime, _ = mimetypes.guess_type(p)
+            mime = mime or "image/png"
+            if mime.startswith("image/") and size_b <= 6 * 1024 * 1024:
+                with open(p, "rb") as fh:
+                    b64_raw = base64.b64encode(fh.read()).decode("ascii")
+                self._attach_pasted_png(b64_raw, name=bname)
 
     def _pick_local_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
@@ -1050,15 +1250,16 @@ class QCopilotDock(_BaseDockWidget):
         for p in paths[:6]:
             if not p or not os.path.isfile(p):
                 continue
+            ext = os.path.splitext(p)[1].lower()
+            if ext in _IMAGE_FILE_EXTS:
+                self._attach_image_files([p])
+                continue
             mime, _ = mimetypes.guess_type(p)
             mime = mime or "application/octet-stream"
             bname = os.path.basename(p)
             size_b = os.path.getsize(p)
             item: dict[str, Any] = {"kind": "file", "name": bname, "path": p, "mime": mime, "size_bytes": size_b}
-            if mime.startswith("image/") and size_b <= 6 * 1024 * 1024:
-                with open(p, "rb") as fh:
-                    item["data_base64"] = base64.b64encode(fh.read()).decode("ascii")
-            elif size_b <= 48 * 1024 and os.path.splitext(p)[1].lower() in (".geojson", ".json", ".csv", ".qml", ".sld", ".sql", ".py", ".txt", ".md"):
+            if size_b <= 48 * 1024 and ext in (".geojson", ".json", ".csv", ".qml", ".sld", ".sql", ".py", ".txt", ".md"):
                 try:
                     with open(p, "r", encoding="utf-8", errors="replace") as fh:
                         item["preview_text"] = fh.read(12000)
@@ -1080,7 +1281,21 @@ class QCopilotDock(_BaseDockWidget):
 
         for idx, att in enumerate(self._attachments):
             btn = QPushButton(f"{att.get('name', 'item')}  ✕", self._att_wrap)
-            btn.setToolTip("Click to remove attachment")
+            mime = str(att.get("mime") or "")
+            b64 = str(att.get("data_base64") or "")
+            if mime.startswith("image/") and b64:
+                try:
+                    pm = QPixmap()
+                    if pm.loadFromData(base64.b64decode(b64)):
+                        keep_ar = qt_enum(Qt, "AspectRatioMode.KeepAspectRatio", "KeepAspectRatio")
+                        smooth = qt_enum(Qt, "TransformationMode.SmoothTransformation", "SmoothTransformation")
+                        thumb = pm.scaled(20, 20, keep_ar, smooth) if (keep_ar is not None and smooth is not None) else pm.scaled(20, 20)
+                        btn.setIcon(QIcon(thumb))
+                        btn.setIconSize(QSize(20, 20))
+                except Exception as exc:
+                    _LOG.debug("Attachment thumbnail decode skipped: %s", exc)
+            dim_tip = f" ({att['width']}x{att['height']})" if att.get("width") and att.get("height") else ""
+            btn.setToolTip(f"Click to remove {att.get('name', 'attachment')}{dim_tip}")
             btn.clicked.connect(lambda _c=False, i=idx: self._remove_attachment(i))
             self._att_row.addWidget(btn)
         self._att_row.addStretch(1)

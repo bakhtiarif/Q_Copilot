@@ -23,9 +23,10 @@ try:
 except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 
-from .core.compat import qt_enum
+from .core.compat import exec_dialog, get_plugin_metadata, qt_enum
 from .core.settings import SettingsStore
 from .tools import build_default_registry
+from .ui.about_dialog import AboutDialog
 from .ui.dock_panel import QCopilotDock
 from .ui.theme import make_vector_icon
 
@@ -88,6 +89,7 @@ class QCopilotPlugin:
         self.action_folders: QAction | None = None
         self.action_data: QAction | None = None
         self.action_profiles: QAction | None = None
+        self.action_about: QAction | None = None
         self.locator_filter: QCopilotLocatorFilter | None = None
 
     def _plugin_icon(self) -> QIcon:
@@ -116,13 +118,18 @@ class QCopilotPlugin:
         self.action_profiles = QAction(make_vector_icon("shield", "#14B8A6", 18), "AI Provider Profiles...", main_win)
         self.action_profiles.triggered.connect(self._open_profiles)
 
+        ver = get_plugin_metadata().get("version") or ""
+        about_label = f"About Q-Copilot (v{ver})..." if ver else "About Q-Copilot..."
+        self.action_about = QAction(make_vector_icon("info", "#14B8A6", 18), about_label, main_win)
+        self.action_about.triggered.connect(self._open_about)
+
         if self.iface is not None:
             self.toolbar = self.iface.addToolBar("Q-Copilot")
             if self.toolbar is not None:
                 self.toolbar.setObjectName("QCopilotToolbar")
                 self.toolbar.addAction(self.action_toggle)
 
-            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles):
+            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_about):
                 self.iface.addPluginToMenu(self.MENU_NAME, act)
 
             # Create and dock panel on the right side
@@ -173,6 +180,11 @@ class QCopilotPlugin:
         dock = self._ensure_dock(visible=True)
         dock._provider_bar.open_profiles_dialog()
 
+    def _open_about(self) -> None:
+        main_win = self.iface.mainWindow() if self.iface is not None else None
+        dlg = AboutDialog(main_win)
+        exec_dialog(dlg)
+
     def _run_locator_prompt(self, prompt: str) -> None:
         dock = self._ensure_dock(visible=True)
         dock.submit_external_prompt(prompt)
@@ -199,7 +211,7 @@ class QCopilotPlugin:
             self.dock = None
 
         if self.iface is not None:
-            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles):
+            for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_about):
                 if act is not None:
                     try:
                         self.iface.removePluginMenu(self.MENU_NAME, act)

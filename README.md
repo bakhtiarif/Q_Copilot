@@ -13,3 +13,7 @@
 1. In QGIS, open **Plugins -> Manage and Install Plugins... -> Install from ZIP**.
 2. Select `q_copilot.zip` and click **Install Plugin**.
 3. Open **Q-Copilot** from the toolbar or **Plugins -> Q-Copilot**, click **API Profiles**, and configure your preferred LLM endpoint and model.
+
+## Authorship & Acknowledgments
+- Authored and maintained by **Bakhtiar Arif**, developed with AI-assisted engineering and human geospatial review.
+- Spatial quality-control rules, size-normalized scoring policies, and Indonesian domain presets in the GeoQC suite are adapted from [GeoQC](https://github.com/nandaisnanda/GeoQC) by Ananda Gunawan (MIT License).
