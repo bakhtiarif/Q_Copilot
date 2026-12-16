@@ -13,9 +13,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-# 9 Slim Always-Active Core Tools; specialist & macro tools auto-load via INTENT_ROUTER_RULES or search_qgis_tools
+# 10 Slim Always-Active Core Tools; specialist & macro tools auto-load via INTENT_ROUTER_RULES or search_qgis_tools
 CORE_ACTIVE_TOOLS: tuple[str, ...] = (
     "get_project_context",
+    "get_user_context",
     "get_layer_info",
     "get_features",
     "get_field_statistics",
@@ -48,6 +49,51 @@ INTENT_ROUTER_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "datum", "srgi", "dgn95", "repair", "perbaiki geometri",
         ),
         ("geoqc_audit_layer", "geoqc_repair_safely", "geoqc_audit_folder", "prepare_clean_layer"),
+    ),
+    (
+        (
+            "open data", "data terbuka", "batas wilayah", "boundary", "boundaries", "geoboundaries",
+            "elevasi", "elevation", "copernicus", "worldcover", "tutupan lahan", "land cover", "landcover",
+            "populasi", "penduduk", "population", "ghsl", "gempa", "earthquake", "bmkg", "usgs",
+            "cuaca", "weather", "curah hujan", "rainfall", "suhu", "temperature", "ina-geoportal",
+            "inageoportal", "rupabumi", "rbi",
+        ),
+        ("open_data_catalog", "load_open_dataset"),
+    ),
+    (
+        (
+            "edit", "digitasi", "digitize", "tambah fitur", "add feature", "hapus fitur", "delete feature",
+            "atribut", "attribute", "field calculator", "kalkulator", "calculate", "hitung", "kolom",
+            "column", "field", "commit", "rollback", "toggle editing", "undo",
+        ),
+        ("edit_features", "calculate_field", "manage_fields", "manage_layer_editing"),
+    ),
+    (
+        (
+            "layer aktif", "active layer", "terpilih", "selected", "selection", "di layar", "on screen",
+            "tampilan peta", "map view", "identify", "identifikasi", "klik", "ukur", "measure", "jarak",
+            "distance", "luas", "pan", "geser peta", "skala", "scale", "extent", "navigasi",
+        ),
+        ("identify_at_point", "measure", "set_map_view"),
+    ),
+    (
+        (
+            "raster", "dem", "hillshade", "singleband", "pseudocolor", "opacity", "transparansi",
+            "transparency", "blending", "properties", "properti", "rename layer", "ganti nama layer",
+            "load style", "save style", "simpan style", "qml", "duplikat layer", "duplicate layer",
+        ),
+        ("set_raster_style", "manage_layer_style", "set_layer_properties"),
+    ),
+    (
+        (
+            "project", "proyek", "qgz", ".qgs", "project baru", "new project", "buka project",
+            "open project", "simpan project", "save project", "crs project", "project crs",
+        ),
+        ("save_project", "open_project", "new_project", "set_project_crs"),
+    ),
+    (
+        ("pyqgis", "python", "console", "skrip", "script"),
+        ("run_pyqgis",),
     ),
     (
         ("reproject", "utm", "crs", "proyeksi", "clean", "bersihkan", "spatial join", "agregasi", "aggregate", "dissolve", "maup", "workflow", "rencana", "pipeline", "buffer", "clip", "intersect", "overlay"),

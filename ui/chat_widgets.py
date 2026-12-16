@@ -26,6 +26,7 @@ from qgis.PyQt.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -784,6 +785,16 @@ class ApprovalRequestCard(QFrame):
         lbl.setWordWrap(True)
         lay.addWidget(lbl)
 
+        code = str((args or {}).get("code") or "") if tool_name == "run_pyqgis" else ""
+        if code:
+            # Show exactly the PyQGIS code that will run, so the user approves what they read
+            code_view = QPlainTextEdit(self)
+            code_view.setReadOnly(True)
+            code_view.setPlainText(code[:6000])
+            code_view.setMaximumHeight(220)
+            code_view.setStyleSheet("font-family: Consolas, 'Courier New', monospace; font-size: 11px;")
+            lay.addWidget(code_view)
+
         btns = QHBoxLayout()
         self._b_once = QPushButton("Allow Once", self)
         self._b_once.setProperty("accent", True)
@@ -791,6 +802,7 @@ class ApprovalRequestCard(QFrame):
 
         self._b_sess = QPushButton("Allow Tool for Session", self)
         self._b_sess.clicked.connect(lambda: self._decide("allow_session", "Allowed for session"))
+        self._b_sess.setVisible(tool_name != "run_pyqgis")  # code is approved every time
 
         self._b_deny = QPushButton("Deny", self)
         self._b_deny.setProperty("danger", True)
