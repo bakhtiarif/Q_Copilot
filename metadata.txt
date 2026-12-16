@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.1.0
+version=1.1.1
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -12,7 +12,7 @@ about=
 
     - Multi-Provider AI and Image Vision: Connect directly to OpenRouter, Google Gemini (OpenAI-compatible), OpenAI, or local Ollama, LM Studio, and vLLM gateways with zero intermediary cloud relay or telemetry.
     - Gold-Standard Spatial Harness: Automatic local UTM and multi-zone Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP area-weighted spatial aggregation, DE-9IM predicate enforcement, ColorBrewer 2.0 cartography compiler, automatic cartographic layer ordering (Point -> Line -> Polygon -> Raster -> Basemap), Symbolic Cartographic QA, and OGC GeoPackage + SLD + ISO 19157-1 lineage export.
-    - Works like a QGIS user: sees the active layer, selection and map view; edits features, runs the Field Calculator, changes Layer Properties and raster symbology, identifies and measures, navigates the Map Canvas, and opens or saves projects, with edits kept in the edit buffer until saved. PyQGIS code is always shown and approved first.
+    - Works like a QGIS user: sees the active layer, selection and map view; edits features, runs the Field Calculator, changes Layer Properties and raster symbology, identifies and measures, navigates the Map Canvas, and opens or saves projects, with edits kept in the edit buffer until saved. PyQGIS code is opened in the QGIS Python Console for you to review and run; the plugin never runs it itself.
     - Open data in one call: administrative boundaries, elevation, land cover, population, earthquakes, weather and Indonesian BIG maps, clipped to your area and labelled with their license.
     - Connected Folders and Layers Panel Drag-and-Drop: Drag layers or groups directly from the QGIS Layers panel into prompts, and mount local workspace folders (Read-Only or Read and Write) with Windows NTFS file-lock protection.
     - QGIS Browser Connections Bridge: Auto-discovers saved QGIS Browser connections (PostgreSQL/PostGIS, MS SQL Server, Oracle, SpatiaLite, WMS/WMTS, WFS/OGC API-Features, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, and OGC SensorThings) with per-connection governance and zero credential exposure via QgsAuthManager.
@@ -30,11 +30,13 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis,editing,field calculator,open data
 changelog=
+    1.1.1
+    - plugins.qgis.org compliance: run_pyqgis no longer executes code inside the plugin (no exec); it opens the code in a new tab of the QGIS Python Console editor and copies it to the clipboard, and the user reviews it and clicks Run Script
+    - Cleaner code for the repository scanners: SHA-256 instead of SHA-1 for open data cache names and no ambiguous variable names
     1.1.0
     - Same QGIS capabilities as Q-Copilot MCP: 18 new tools for editing (edit_features, calculate_field, manage_fields, manage_layer_editing), the map view (get_user_context, identify_at_point, measure, set_map_view), layer styling (set_raster_style, manage_layer_style, set_layer_properties), projects (new_project, open_project, save_project, set_project_crs), open data (open_data_catalog, load_open_dataset) and run_pyqgis
     - Edits go to the layer's edit buffer like in QGIS, so they can be reviewed in the Attribute Table and undone with Ctrl+Z until saved; projects are not closed over unsaved work without asking
     - Open data: geoBoundaries, Copernicus DEM GLO-30, ESA WorldCover, GHSL population, USGS and BMKG earthquakes, Open-Meteo weather and BIG / Ina-Geoportal, clipped to the area and with license and attribution in the layer metadata; downloads run off the QGIS main thread
-    - run_pyqgis: the approval card shows the code, and it is approved every time (no "Allow Tool for Session", also in Autopilot); not offered in Ask mode
     - Layers panel: rename groups, set the active layer and duplicate layers; basemaps add OSM Humanitarian and CyclOSM, each with its license; fields can be date or datetime
     - GeoQC repair: the 5 m / 5 percent safety limits now apply in every mode, also after overlap removal, gap filling and road snapping; changes over the limit are rolled back and pinned in QC_Review; large enclosed gaps are flagged as possibly unloaded neighbouring regions instead of being filled
     - Processing: every required output is given a temporary destination (GRASS `output`, `OUTPUT_HTML_FILE`, ...), only real layer files are loaded, and optional-parameter detection works on QGIS 4

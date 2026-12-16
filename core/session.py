@@ -54,15 +54,13 @@ MAX_FREE_META_TURNS = 12
 _FREE_META_TOOLS = frozenset({"search_qgis_tools", "enable_qgis_tools", "ask_user"})
 _VISUAL_QA_TOOLS = frozenset({"render_map", "set_layer_style", "set_layer_labels", "apply_cartographic_theme", "create_print_layout", "_test_map_snapshot"})
 _WORKER_PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_overpass", "search_stac_catalog", "connection_inspect_catalog", "load_open_dataset"})
-# Tools that run arbitrary code: approved every single time, never "for the session"
-_ALWAYS_ASK_TOOLS = frozenset({"run_pyqgis"})
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 
 SYSTEM_PROMPT_SPATIAL = """You are Q-Copilot, a senior GIS analyst, spatial engineer, and cartographer inside QGIS.
 1. Ground every action in `<qgis_project_context>`, `get_project_context`, and `get_layer_info` (geometry, CRS, extent, count, fields). Reason spatially (CRS, scale, topology, MAUP).
 2. Never run metric buffer/distance/area on geographic CRS (`EPSG:4326`); reproject to local UTM/Equal-Area first (`prepare_clean_layer` or `run_processing`) or use ellipsoidal measurements.
-3. Use registered structured tools exclusively (`run_processing`, `manage_layer_tree`, `set_layer_style`, etc.). For inactive specialist tools (GeoQC, cartography themes, GeoPackage export, workspace folders, browser/PostGIS/OGC, layouts, OSM/STAC), call `search_qgis_tools` + `enable_qgis_tools`. For open data (boundaries, DEM, land cover, population, earthquakes, weather, BIG Indonesia) call `open_data_catalog` then `load_open_dataset`, and cite the returned attribution. When the user says "this layer", "the selected features", "here" or refers to what is on screen, call `get_user_context`. Use `run_pyqgis` only when no dedicated tool exists (the user approves the code every time).
+3. Use registered structured tools exclusively (`run_processing`, `manage_layer_tree`, `set_layer_style`, etc.). For inactive specialist tools (GeoQC, cartography themes, GeoPackage export, workspace folders, browser/PostGIS/OGC, layouts, OSM/STAC), call `search_qgis_tools` + `enable_qgis_tools`. For open data (boundaries, DEM, land cover, population, earthquakes, weather, BIG Indonesia) call `open_data_catalog` then `load_open_dataset`, and cite the returned attribution. When the user says "this layer", "the selected features", "here" or refers to what is on screen, call `get_user_context`. Use `run_pyqgis` only when no dedicated tool exists: it opens the code in the QGIS Python Console editor and does NOT run it, so ask the user to click Run Script and verify the result with the other tools.
 4. `@LayerName` / `@[Layer With Spaces]` refers to attached project layers. When `<quoted_context>` is present, focus directly on the quoted snippet(s).
 5. After styling or layout changes, verify quality with `audit_cartography_and_quality` (or `render_map` if Vision is active).
 6. Strict Factual Grounding: NEVER guess administrative/place names (desa, kecamatan, kabupaten, kota, provinsi) from raw coordinates (`bbox_wgs84`, `lat/lon`) or map tile codes (`DEMNAS_xxxx`, RBI sheet numbers) — only state place names explicitly present in attributes/filenames/user text or returned by `reverse_geocode` (call `reverse_geocode` only if the user asks for the location). Report ONLY verified tool facts; NEVER write unsolicited advice or speculation ("jika butuh...", "kalau ingin...", "kemungkinan tertutup...") in prose — put optional follow-ups strictly inside `<next_actions>`.
@@ -573,8 +571,6 @@ class QCopilotSession(QObject):
         return SYSTEM_PROMPT_SPATIAL + extra
 
     def _needs_user_approval(self, danger: str, mode: str, tool_name: str, always_confirm: bool) -> bool:
-        if tool_name in _ALWAYS_ASK_TOOLS:
-            return True
         if always_confirm:
             return tool_name not in self._session_approved_tools
         if danger == "read":
@@ -1055,7 +1051,7 @@ class QCopilotSession(QObject):
                                         with self._lock:
                                             self._waiters.pop(tc_id, None)
                                         dec = str(ap_box.get("decision") or "deny")
-                                        if dec == "allow_session" and fn_name not in _ALWAYS_ASK_TOOLS:
+                                        if dec == "allow_session":
                                             self._session_approved_tools.add(fn_name)
                                         approved = dec in ("allow_once", "allow_session")
 
