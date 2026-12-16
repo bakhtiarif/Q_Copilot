@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.1.1
+version=1.1.2
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -30,6 +30,8 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis,editing,field calculator,open data
 changelog=
+    1.1.2
+    - Qt6 compatibility check: the raster pseudocolor fallback uses the fully scoped enum QgsColorRampShader.Type.Interpolated
     1.1.1
     - plugins.qgis.org compliance: run_pyqgis no longer executes code inside the plugin (no exec); it opens the code in a new tab of the QGIS Python Console editor and copies it to the clipboard, and the user reviews it and clicks Run Script
     - Cleaner code for the repository scanners: SHA-256 instead of SHA-1 for open data cache names and no ambiguous variable names
