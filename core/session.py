@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import logging
 
+import copy
 import datetime
+import http.client
 import json
+import queue
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -148,10 +152,69 @@ def _strip_stale_project_contexts(messages: list[dict[str, Any]]) -> list[dict[s
     return out
 
 
+_OLD_RESULT_CHARS = 600
+_SUMMARY_USER_CHARS = 8000
+_SUMMARY_TITLE = "[Summary of the earlier part of this chat]"
+
+
+def _message_text(msg: dict[str, Any]) -> str:
+    c = msg.get("content")
+    if isinstance(c, list):
+        c = " ".join(str(b.get("text") or "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    return _CTX_BLOCK_RE.sub("", str(c or "")).strip()
+
+
+def _shorten_old_tool_results(messages: list[dict[str, Any]], max_chars: int) -> tuple[list[dict[str, Any]], int]:
+    """Shortens tool results from the oldest on until the history fits; the newest two stay whole.
+
+    Keeps one long task within limits without dropping steps, so every tool call keeps its answer."""
+    out = list(messages)
+    total = sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in out)
+    tool_idx = [i for i, m in enumerate(out) if m.get("role") == "tool"][:-2]
+    for i in tool_idx:
+        if total <= max_chars:
+            break
+        c = out[i].get("content")
+        if isinstance(c, str) and len(c) > _OLD_RESULT_CHARS + 100:
+            short = f"{c[:_OLD_RESULT_CHARS]}...(older result shortened from {len(c)} characters)"
+            out[i] = {**out[i], "content": short}
+            total -= len(c) - len(short)
+    return out, total
+
+
+def _user_requests(messages: list[dict[str, Any]]) -> list[str]:
+    """What the user asked for, in order; the first requests (often rules for the whole chat) are always kept."""
+    texts: list[str] = []
+    for m in messages:
+        txt = _message_text(m) if m.get("role") == "user" else ""
+        if txt.startswith(_SUMMARY_TITLE):  # an earlier summary: its requests still count
+            body = txt.split("\n")[2:]
+            texts += [ln[2:] for ln in body[:body.index("Recent steps:")] if ln.startswith("- ")] if "Recent steps:" in body else []
+        elif txt and not txt.startswith("["):  # "[...]" are notes of Q-Copilot itself
+            texts.append(txt)
+    kept: list[str] = []
+    budget = _SUMMARY_USER_CHARS
+    for txt in texts[:3]:
+        kept.append(txt[:1500])
+        budget -= len(kept[-1])
+    tail: list[str] = []
+    for txt in reversed(texts[3:]):
+        if budget <= 0:
+            break
+        tail.append(txt[:max(200, min(1000, budget))])
+        budget -= len(tail[-1])
+    if len(texts) > 3 + len(tail):
+        kept.append(f"({len(texts) - 3 - len(tail)} more requests left out)")
+    return kept + list(reversed(tail))
+
+
 def compact_history(messages: list[dict[str, Any]], max_chars: int = 48000) -> tuple[list[dict[str, Any]], bool]:
-    """Compacts long thread histories while strictly preserving assistant->tool call pairing."""
+    """Compacts long thread histories while strictly preserving assistant->tool call pairing.
+
+    First old tool results are shortened; only when that is not enough are earlier turns summarized, and the
+    summary keeps every instruction of the user (such as "always use EPSG:23830")."""
     messages = _strip_stale_project_contexts(messages)
-    total = sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages)
+    messages, total = _shorten_old_tool_results(messages, max_chars)
     if total <= max_chars or len(messages) < 8:
         return messages, False
 
@@ -164,13 +227,12 @@ def compact_history(messages: list[dict[str, Any]], max_chars: int = 48000) -> t
 
     split_at = safe_splits[-1]
     older, kept = messages[:split_at], messages[split_at:]
-    summary = ["[Auto-summary of earlier project steps]:"]
+    summary = [_SUMMARY_TITLE,
+               "Instructions and requests of the user, in order. They still apply unless the user changed them:"]
+    summary += [f"- {txt}" for txt in _user_requests(older)]
+    summary.append("Recent steps:")
     for m in older[-10:]:
-        role = m.get("role")
-        if role == "user" and isinstance(m.get("content"), str):
-            u = m["content"].split("</qgis_project_context>")[-1].strip()
-            summary.append(f"- User: {u[:160]}")
-        elif role == "assistant":
+        if m.get("role") == "assistant":
             tcs = [str((tc.get("function") or {}).get("name") or "") for tc in (m.get("tool_calls") or [])]
             if tcs:
                 summary.append(f"- Tools run: {', '.join(t for t in tcs if t)}")
@@ -178,6 +240,28 @@ def compact_history(messages: list[dict[str, Any]], max_chars: int = 48000) -> t
             if txt:
                 summary.append(f"- Outcome: {txt[:180]}")
     return [{"role": "user", "content": "\n".join(summary)}, *kept], True
+
+
+def close_open_tool_calls(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Gives every tool call of the model an answer: the ones that did not run are answered CANCELLED."""
+    out: list[dict[str, Any]] = []
+    i, n = 0, len(history)
+    while i < n:
+        msg = history[i]
+        out.append(msg)
+        i += 1
+        ids = [str(tc.get("id")) for tc in msg.get("tool_calls") or [] if isinstance(tc, dict) and tc.get("id")]
+        if not ids:
+            continue
+        answered: set[str] = set()
+        while i < n and history[i].get("role") == "tool":
+            answered.add(str(history[i].get("tool_call_id")))
+            out.append(history[i])
+            i += 1
+        out += [{"role": "tool", "tool_call_id": tc_id,
+                 "content": json.dumps({"_error": "Stopped by the user before this step ran.", "code": "CANCELLED"})}
+                for tc_id in ids if tc_id not in answered]
+    return out
 
 
 _ACTION_INTENT_RE = re.compile(
@@ -382,6 +466,17 @@ class QCopilotSession(QObject):
             self._threads.pop(thread_id, None)
             self._enabled_tools.pop(thread_id, None)
 
+    def export_thread(self, thread_id: str) -> list[dict[str, Any]]:
+        """A copy of one chat's history, for saving it with the project."""
+        with self._lock:
+            return copy.deepcopy(self._threads.get(thread_id) or [])
+
+    def import_thread(self, thread_id: str, history: list[dict[str, Any]]) -> None:
+        """Puts back a saved chat's history so the model remembers it when the chat continues."""
+        clean = [dict(m) for m in history or [] if isinstance(m, dict) and m.get("role")]
+        with self._lock:
+            self._threads[thread_id] = close_open_tool_calls(clean)
+
     def cancel_run(self, run_id: str = "") -> None:
         with self._lock:
             if run_id and run_id in self._active_cancels:
@@ -523,8 +618,11 @@ class QCopilotSession(QObject):
     ) -> str:
         """Main-Thread entrypoint: snapshots all QGIS/Qt state into pure Python structures before spawning thread."""
         run_id = f"run-{uuid.uuid4().hex[:10]}"
-        prof = ProviderProfile.from_dict(self._settings.active_profile().to_dict())
+        prof = self._settings.ready_profile()
         url_err = validate_base_url(prof.base_url)
+        if not url_err and prof.key_stored and prof.requires_api_key and not prof.api_key:
+            url_err = (f"The API key of '{prof.name}' could not be read from QGIS Authentication. Enter the QGIS master "
+                       "password when QGIS asks for it, or type the key again in API Profiles.")
         if url_err or not prof.is_ready:
             msg = url_err or f"Profile '{prof.name}' is incomplete. Click 'API Profiles' to configure API Key and Model."
             self.error_occurred.emit(run_id, msg)
@@ -782,6 +880,7 @@ class QCopilotSession(QObject):
         gate_retries = 0
         max_gate_retries = 2
         pending_tool_names: list[str] = []
+        user_declined = False  # after a Deny the model answers in words: the step is not forced again
 
         try:
             while True:
@@ -853,6 +952,9 @@ class QCopilotSession(QObject):
                 step_txt = str(asst_msg.get("content") or "")
                 if step_txt:
                     final_text = step_txt
+                if resp_step.get("truncated") and not asst_msg.get("tool_calls"):
+                    final_text = (f"{final_text.rstrip()}\n\n*The answer was cut off by the length limit of the model. "
+                                  "Raise Max Tokens in API Profiles, or ask for the rest.*").strip()
 
                 tool_calls = asst_msg.get("tool_calls") or []
                 if not tool_calls:
@@ -864,7 +966,7 @@ class QCopilotSession(QObject):
                     zero_tool_violation = needs_action and (len(successful_tools) == 0)
                     unresolved_err_violation = last_step_had_error and (mode != "ask") and prof.supports_tools
 
-                    if zero_tool_violation or unresolved_err_violation:
+                    if (zero_tool_violation or unresolved_err_violation) and not user_declined:
                         err_detail = (
                             f"{failed_tools[-1][0]}: {failed_tools[-1][1]}"
                             if failed_tools
@@ -984,7 +1086,6 @@ class QCopilotSession(QObject):
                 with self._lock:
                     self._threads.setdefault(thread_id, []).append(asst_msg)
 
-                tool_msgs: list[dict[str, Any]] = []
                 vision_captures: list[tuple[str, str]] = []
 
                 for tc in tool_calls:
@@ -1114,7 +1215,13 @@ class QCopilotSession(QObject):
                                         approved = lasting or dec == "allow_once"
 
                                     if not approved:
-                                        payload_obj = {"_error": f"User declined execution of `{fn_name}`.", "code": "USER_DENIED"}
+                                        user_declined = True
+                                        payload_obj = {
+                                            "_error": f"The user declined `{fn_name}`, so it did not run.",
+                                            "code": "USER_DENIED",
+                                            "suggestion": "Do not try this step again in another way. Tell the user in words what was "
+                                                          "not done, or ask what they want instead.",
+                                        }
                                         self.tool_started.emit(run_id, tc_id, fn_name, args)
                                         self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                                     else:
@@ -1158,7 +1265,9 @@ class QCopilotSession(QObject):
                                             payload_obj["_warnings"] = pf["warnings"]
                                         self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
 
-                    if isinstance(payload_obj, dict) and payload_obj.get("_error"):
+                    if isinstance(payload_obj, dict) and payload_obj.get("code") == "USER_DENIED":
+                        pass  # a decision of the user, not an error to repair
+                    elif isinstance(payload_obj, dict) and payload_obj.get("_error"):
                         last_step_had_error = True
                         failed_tools.append((fn_name or "tool", str(payload_obj.get("_error") or "error")[:140]))
                     elif fn_name not in _FREE_META_TOOLS:
@@ -1181,16 +1290,15 @@ class QCopilotSession(QObject):
                     ser = json.dumps(clean_res, ensure_ascii=False, default=str)
                     if len(ser) > 12000:
                         ser = ser[:12000] + "...(truncated)"
-                    tool_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": ser})
+                    with self._lock:  # at once: a Stop before the next call keeps this result
+                        self._threads.setdefault(thread_id, []).append({"role": "tool", "tool_call_id": tc_id, "content": ser})
 
                 if vision_captures and prof.supports_vision:
                     v_blocks: list[dict[str, Any]] = [{"type": "text", "text": "Rendered map snapshot for visual inspection:"}]
                     for _, uri in vision_captures[:3]:
                         v_blocks.append({"type": "image_url", "image_url": {"url": uri}})
-                    tool_msgs.append({"role": "user", "content": v_blocks})
-
-                with self._lock:
-                    self._threads.setdefault(thread_id, []).extend(tool_msgs)
+                    with self._lock:
+                        self._threads.setdefault(thread_id, []).append({"role": "user", "content": v_blocks})
 
                 # Grant +1 automatic grace recovery step if the final quota step hit a tool error (e.g. PyQGIS retry)
                 if work_steps_used == max_steps and last_step_had_error and not grace_granted:
@@ -1230,6 +1338,8 @@ class QCopilotSession(QObject):
             self.run_completed.emit(run_id, "failed", scrub_ai_slop(final_text, is_streaming=False, effort=effort), fail_stats)
         finally:
             with self._lock:
+                if thread_id in self._threads:  # Stop can leave tool calls unanswered; providers refuse such a history
+                    self._threads[thread_id] = close_open_tool_calls(self._threads[thread_id])
                 self._active_cancels.pop(run_id, None)
 
     def _stream_completion(
@@ -1247,8 +1357,9 @@ class QCopilotSession(QObject):
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "temperature": prof.temperature,
         }
+        if prof.temperature is not None:
+            body["temperature"] = prof.temperature
         if prof.max_tokens > 0:
             body["max_tokens"] = prof.max_tokens
         if tools:
@@ -1262,7 +1373,33 @@ class QCopilotSession(QObject):
                 method="POST",
             )
 
-        req = _make_req(body)
+        stopped = {"assistant_message": {"role": "assistant", "content": None}, "prompt_tokens": 0, "completion_tokens": 0,
+                   "cached_tokens": 0, "tokens_estimated": False}
+        attempt = 0
+        adjustments = 0
+        while True:
+            try:
+                resp = _open_cancellable(lambda: open_url_with_qgis_net(_make_req(body), timeout=240.0, net_config=net_config), cancel_ev)
+                break
+            except _Cancelled:
+                return stopped
+            except urllib.error.HTTPError as http_err:
+                detail = _read_error_body(http_err)
+                refused = _refused_parameter(detail, body) if http_err.code in (400, 422) and adjustments < 4 else None
+                if refused is not None:  # the model does not take this parameter: send the request without it
+                    adjustments += 1
+                    value = body.pop(refused)
+                    if refused == "max_tokens" and "max_completion_tokens" in detail.lower():
+                        body["max_completion_tokens"] = value
+                    continue
+                attempt += 1
+                if http_err.code in _RETRY_STATUSES and attempt < _MAX_ATTEMPTS:
+                    wait = _retry_wait(http_err, attempt)
+                    self.status_changed.emit(run_id, f"{prof.name} is busy (HTTP {http_err.code}) · trying again in {wait:.0f} s...")
+                    if cancel_ev.wait(wait):
+                        return stopped
+                    continue
+                raise RuntimeError(f"HTTP {http_err.code} from {prof.name}: {_provider_message(detail) or http_err.reason}") from http_err
 
         valid_tool_names = {
             str((t.get("function") or {}).get("name") or "").strip()
@@ -1280,26 +1417,20 @@ class QCopilotSession(QObject):
         p_tok = 0
         c_tok = 0
         cached_tok = 0
+        truncated = False
 
+        # The connection is read in a thread of its own, so that Stop returns at once, also while the provider is silent
         try:
-            resp = open_url_with_qgis_net(req, timeout=240.0, net_config=net_config)
-        except urllib.error.HTTPError as http_err:
-            detail = ""
-            try:
-                detail = http_err.read().decode("utf-8", errors="replace")[:500]
-            except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 848)
-            if http_err.code in (400, 422) and "stream_options" in detail.lower():
-                fallback_body = {k: v for k, v in body.items() if k != "stream_options"}
-                resp = open_url_with_qgis_net(_make_req(fallback_body), timeout=240.0, net_config=net_config)
-            else:
-                raise RuntimeError(f"HTTP {http_err.code} from {prof.name}: {detail or http_err.reason}") from http_err
-
-        with resp:
             ctype = str(resp.headers.get("Content-Type", "") or "").lower()
             if "text/event-stream" not in ctype:
-                raw_json = json.loads(resp.read().decode("utf-8", errors="replace"))
-                choice = ((raw_json.get("choices") or [{}])[0]).get("message") or {}
+                try:
+                    raw_json = json.loads(_read_until_cancel(resp, cancel_ev).decode("utf-8", errors="replace"))
+                except _Cancelled:
+                    return stopped
+                if raw_json.get("error"):
+                    raise RuntimeError(f"{prof.name} reported an error: {_provider_message(json.dumps(raw_json))}")
+                first = (raw_json.get("choices") or [{}])[0]
+                choice = first.get("message") or {}
                 asst_non_sse = choice if choice.get("role") else {"role": "assistant", **choice}
                 txt = str(asst_non_sse.get("content") or "")
                 if not asst_non_sse.get("tool_calls") and valid_tool_names and txt:
@@ -1322,11 +1453,10 @@ class QCopilotSession(QObject):
                     "completion_tokens": c_u,
                     "cached_tokens": ca_u,
                     "tokens_estimated": est,
+                    "truncated": first.get("finish_reason") == "length",
                 }
 
-            for raw_line in resp:
-                if cancel_ev.is_set():
-                    break
+            for raw_line in _lines_until_cancel(resp, cancel_ev):
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or not line.startswith("data:"):
                     continue
@@ -1336,8 +1466,12 @@ class QCopilotSession(QObject):
                 try:
                     chunk = json.loads(data_str)
                 except ValueError:
-                    logging.getLogger("q_copilot").debug("Skipped item on fallback in %s:%d", __name__, 878)
+                    logging.getLogger("q_copilot").debug("Skipped a line of the stream that is not JSON")
                     continue
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("error"):  # the provider failed after it started answering
+                    raise RuntimeError(f"{prof.name} stopped with an error while answering: {_provider_message(json.dumps(chunk))}")
 
                 if isinstance(chunk.get("usage"), dict):
                     p_u, c_u, ca_u = _extract_usage_counts(chunk["usage"])
@@ -1351,6 +1485,8 @@ class QCopilotSession(QObject):
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
+                if choices[0].get("finish_reason") == "length":
+                    truncated = True
                 delta = choices[0].get("delta") or {}
 
                 if delta.get("content"):
@@ -1392,6 +1528,10 @@ class QCopilotSession(QObject):
                         slot["function"]["name"] += str(fn_d["name"])
                     if fn_d.get("arguments"):
                         slot["function"]["arguments"] += str(fn_d["arguments"])
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):
+            if not cancel_ev.is_set():
+                raise
+            # Stop closed the connection: what arrived so far is kept below
 
         if pending_delta and not self._shutting_down and not cancel_ev.is_set():
             self.token_received.emit(run_id, "".join(pending_delta))
@@ -1431,4 +1571,156 @@ class QCopilotSession(QObject):
             "completion_tokens": c_tok,
             "cached_tokens": cached_tok,
             "tokens_estimated": est_sse,
+            "truncated": truncated,
         }
+
+
+class _Cancelled(Exception):
+    """The user clicked Stop before the provider answered."""
+
+
+_RETRY_STATUSES = (429, 502, 503, 504)  # too many requests, or the provider is busy
+_MAX_ATTEMPTS = 3
+_MAX_RETRY_WAIT_SEC = 30.0
+_REFUSABLE_PARAMETERS = ("stream_options", "temperature", "max_tokens", "max_completion_tokens")
+
+
+def _open_cancellable(opener: Callable[[], Any], cancel_ev: threading.Event) -> Any:
+    """Runs `opener` (which blocks until the provider sends its headers) so that Stop does not have to wait for it."""
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            box["resp"] = opener()
+        except BaseException as exc:  # handed to the waiting thread below
+            box["err"] = exc
+        finally:
+            done.set()
+            if cancel_ev.is_set() and "resp" in box:  # nobody waits for this answer any more
+                _abort_response(box["resp"])
+
+    threading.Thread(target=run, daemon=True, name="q-copilot-request").start()
+    while not done.wait(0.1):
+        if cancel_ev.is_set():
+            raise _Cancelled()
+    if "err" in box:
+        raise box["err"]
+    return box["resp"]
+
+
+def _abort_response(resp: Any) -> None:
+    """Closes a response that no thread is reading any more."""
+    _shutdown_socket(resp)
+    try:
+        resp.close()
+    except (OSError, ValueError, AttributeError):
+        logging.getLogger("q_copilot").debug("Closing the provider connection failed", exc_info=True)
+
+
+_END_OF_STREAM = object()
+
+
+def _shutdown_socket(resp: Any) -> None:
+    """Ends the connection without waiting: the provider's next write is refused, which wakes the reading thread."""
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            logging.getLogger("q_copilot").debug("The provider connection was already closed")
+
+
+def _lines_until_cancel(resp: Any, cancel_ev: threading.Event) -> Any:
+    """The lines of a streamed answer; stops at once on Stop. A thread of its own reads and closes the connection."""
+    lines: queue.Queue = queue.Queue()
+
+    def read() -> None:
+        try:
+            for line in resp:
+                lines.put(line)
+                if cancel_ev.is_set():
+                    break
+        except Exception as exc:  # handed to the waiting thread below
+            lines.put(exc)
+        finally:
+            lines.put(_END_OF_STREAM)
+            _abort_response(resp)
+
+    threading.Thread(target=read, daemon=True, name="q-copilot-stream").start()
+    while True:
+        try:
+            item = lines.get(timeout=0.1)
+        except queue.Empty:
+            if cancel_ev.is_set():
+                _shutdown_socket(resp)
+                return
+            continue
+        if item is _END_OF_STREAM or cancel_ev.is_set():
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield item
+
+
+def _read_until_cancel(resp: Any, cancel_ev: threading.Event) -> bytes:
+    """The whole body of an answer that is not streamed; raises _Cancelled on Stop."""
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def read() -> None:
+        try:
+            box["data"] = resp.read()
+        except Exception as exc:  # handed to the waiting thread below
+            box["err"] = exc
+        finally:
+            done.set()
+            _abort_response(resp)
+
+    threading.Thread(target=read, daemon=True, name="q-copilot-read").start()
+    while not done.wait(0.1):
+        if cancel_ev.is_set():
+            _shutdown_socket(resp)
+            raise _Cancelled()
+    if "err" in box:
+        raise box["err"]
+    return box["data"]
+
+
+def _read_error_body(http_err: urllib.error.HTTPError) -> str:
+    try:
+        return http_err.read().decode("utf-8", errors="replace")[:2000]
+    except (OSError, ValueError, AttributeError):
+        logging.getLogger("q_copilot").debug("Could not read the error of the provider", exc_info=True)
+        return ""
+
+
+def _provider_message(detail: str) -> str:
+    """The message of an OpenAI-style error body ({"error": {"message": ...}}), else the text itself."""
+    try:
+        data = json.loads(detail)
+    except ValueError:
+        return scrub_secrets(detail.strip()[:500])
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        return scrub_secrets(str(err.get("message") or err.get("code") or json.dumps(err))[:500])
+    if isinstance(err, str):
+        return scrub_secrets(err[:500])
+    return scrub_secrets(detail.strip()[:500])
+
+
+def _refused_parameter(detail: str, body: dict[str, Any]) -> str | None:
+    """The request parameter that the provider named in its 400 error, if Q-Copilot can leave it out."""
+    low = detail.lower()
+    if "max_completion_tokens" in low and "max_tokens" in body:
+        return "max_tokens"
+    return next((name for name in _REFUSABLE_PARAMETERS if name in body and name in low), None)
+
+
+def _retry_wait(http_err: urllib.error.HTTPError, attempt: int) -> float:
+    header = http_err.headers.get("Retry-After") if http_err.headers is not None else None
+    try:
+        wait = float(header)
+    except (TypeError, ValueError):
+        wait = 2.0 * attempt
+    return min(max(0.0, wait), _MAX_RETRY_WAIT_SEC)

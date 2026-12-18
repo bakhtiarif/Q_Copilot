@@ -99,45 +99,6 @@ def estimate_prompt_task_load(user_text: str, effort: str = "medium") -> dict[st
     }
 
 
-# Conversational RLHF filler openers (Indonesian & English)
-_LEADING_SLOP_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"^\s*(?:tentu(?:\s+saja)?|baik(?:lah)?|siap|oke|beres|dengan\s+senang\s+hati|"
-        r"sure(?:\s+thing)?|certainly|absolutely|great(?:\s+question)?|of\s+course|alright)"
-        r"[\s,!.:;-]+",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"^\s*(?:berikut(?:\s+adalah|\s+ini)?|ini\s+adalah|mari\s+kita\s+(?:lihat|bahas|analisis)|"
-        r"saya\s+(?:telah|sudah)\s+(?:menjalankan|menyelesaikan|memeriksa|mengecek)\s+[^.\n]{0,80}[.:]\s*|"
-        r"here\s+(?:is|are)\s+(?:the|a|your)\s+[^:\n]{0,60}:\s*|"
-        r"i\s+have\s+(?:completed|executed|checked|analyzed)\s+[^.\n]{0,80}[.:]\s*)",
-        re.IGNORECASE,
-    ),
-)
-
-# Conversational RLHF sign-offs
-_TRAILING_SLOP_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"(?:\n+|\s+)(?:semoga\s+(?:membantu|bermanfaat)[^.\n]*[.!]?|"
-        r"silakan\s+(?:beri\s+tahu|tanyakan|hubungi)\s+jika[^.\n]*[.!]?|"
-        r"jangan\s+ragu\s+untuk\s+bertanya[^.\n]*[.!]?|"
-        r"apakah\s+ada\s+hal\s+lain\s+yang\s+bisa\s+saya\s+bantu\??|"
-        r"i\s+hope\s+this\s+helps[^.\n]*[.!]?|"
-        r"let\s+me\s+know\s+if\s+you\s+(?:need|have|want)[^.\n]*[.!]?|"
-        r"feel\s+free\s+to\s+ask[^.\n]*[.!]?)\s*$",
-        re.IGNORECASE,
-    ),
-)
-
-# Rigid container headings that scream AI template
-_SLOP_HEADER_LINE_RE = re.compile(
-    r"(?im)^\s*#{1,4}\s*(?:ringkasan(?:\s+hasil)?|kesimpulan|penutup|intinya|"
-    r"summary|conclusion|bottom\s+line|key\s+takeaways|verdict|"
-    r"rekomendasi\s+tindak\s+lanjut|tindak\s+lanjut|next\s+steps?)\s*:?\s*$"
-)
-_HORIZONTAL_RULE_RE = re.compile(r"(?m)^\s*(?:---+|___+|\*\*\*+)\s*$")
-
 # Decorative emojis in narrative prose (keeps clean technical symbols)
 _DECORATIVE_EMOJI_RE = re.compile(
     "["
@@ -642,78 +603,19 @@ def build_output_contract_prompt(
     )
 
 
-def _compact_wide_markdown_tables(text: str, max_cols: int = 4) -> str:
-    """Caps Markdown tables to `max_cols` columns so narrow QGIS dock panels (~380px) never break layout."""
-    out_lines: list[str] = []
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("|") and s.endswith("|") and s.count("|") > (max_cols + 1):
-            cells = [c.strip() for c in s.strip("|").split("|")]
-            if len(cells) > max_cols:
-                is_sep = all(set(c) <= {"-", ":", " "} for c in cells)
-                kept = cells[: max_cols - 1]
-                if is_sep:
-                    kept.append("---")
-                else:
-                    rest = " · ".join(c for c in cells[max_cols - 1 :] if c)
-                    kept.append(rest[:64] + ("…" if len(rest) > 64 else ""))
-                out_lines.append("| " + " | ".join(kept) + " |")
-                continue
-        out_lines.append(line)
-    return "\n".join(out_lines)
-
-
-def _downscale_short_headings(text: str) -> str:
-    """Replaces oversized `#`/`##` headings with clean bold labels when total prose is brief (< 90 words)."""
-    words = text.split()
-    if len(words) >= 90:
-        return text
-    return re.sub(r"(?m)^\s*#{1,3}\s+([^\n]+)$", r"**\1**", text)
-
-
 def scrub_ai_slop(raw_text: str, *, is_streaming: bool = False, effort: str = "medium") -> str:
-    """
-    Deterministically strips AI filler openers, sign-offs, decorative emojis, `<next_actions>` blocks,
-    horizontal rules, and oversized dock tables from assistant prose.
-    """
+    """Takes the hidden `<next_actions>` block out of an answer; everything else is shown as the model wrote it.
+
+    The style of the answers is set in the system prompt: rewriting them here changed words, paths and tables."""
     txt = str(raw_text or "")
     if not txt:
         return ""
-
-    # 1. Remove complete or in-flight `<next_actions>` blocks so raw tags never flash in chat
     txt = _NEXT_ACTIONS_BLOCK_RE.sub("", txt)
     if is_streaming:
         idx_open = txt.lower().find("<next_actions")
         if idx_open != -1:
             txt = txt[:idx_open]
         txt = _PARTIAL_NEXT_TAG_RE.sub("", txt)
-
-    # 2. Strip decorative emojis & awkward translationese
-    txt = _DECORATIVE_EMOJI_RE.sub("", txt)
-    for rx_tr, repl in _TRANSLATIONESE_FIXES:
-        txt = rx_tr.sub(repl, txt)
-
-    # 3. Strip horizontal rules & rigid container headers
-    txt = _HORIZONTAL_RULE_RE.sub("", txt)
-    txt = _SLOP_HEADER_LINE_RE.sub("", txt)
-
-    # 4. Strip leading conversational filler (avoid stripping while < 24 chars during streaming)
-    if not is_streaming or len(txt) >= 28:
-        for _ in range(2):
-            before = txt
-            for rx_lead in _LEADING_SLOP_PATTERNS:
-                txt = rx_lead.sub("", txt, count=1)
-            if txt == before:
-                break
-
-    # 5. Strip trailing sign-offs on finalized message
-    if not is_streaming:
-        for rx_tail in _TRAILING_SLOP_PATTERNS:
-            txt = rx_tail.sub("", txt)
-        txt = _compact_wide_markdown_tables(txt, max_cols=4)
-        txt = _downscale_short_headings(txt)
-
-    # Normalize excessive blank lines
     txt = re.sub(r"\n{3,}", "\n\n", txt)
     return txt.strip() if not is_streaming else txt.lstrip()
 

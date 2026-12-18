@@ -25,6 +25,8 @@ import mimetypes
 import os
 import re
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 _LOG = logging.getLogger("q_copilot")
@@ -40,6 +42,7 @@ from qgis.PyQt.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
     QMessageBox,
@@ -57,6 +60,7 @@ try:
 except Exception:
     from qgis.PyQt.QtWidgets import QDockWidget as _BaseDockWidget
 
+from ..core.chat_store import UNSAVED, ChatStore, strip_images, trim_history
 from ..core.checkpoints import CheckpointManager
 from ..core.compat import exec_dialog, get_plugin_metadata, is_raster_layer, is_vector_layer, qt_enum
 from ..core.connected_folders import ConnectedFolderStore
@@ -602,6 +606,14 @@ class ComposerTextEdit(QPlainTextEdit):
         super().insertFromMimeData(source)
 
 
+def _project_file_name() -> str:
+    try:
+        from qgis.core import QgsProject
+    except ImportError:
+        return ""
+    return str(QgsProject.instance().fileName() or "")
+
+
 class QCopilotDock(_BaseDockWidget):
     """Primary Q-Copilot Dockable Panel inside QGIS."""
 
@@ -611,6 +623,7 @@ class QCopilotDock(_BaseDockWidget):
         settings: SettingsStore,
         registry: ToolRegistry,
         parent: QWidget | None = None,
+        chat_store: ChatStore | None = None,
     ) -> None:
         ver = get_plugin_metadata().get("version") or ""
         super().__init__(f"Q-Copilot v{ver}" if ver else "Q-Copilot", parent)
@@ -622,13 +635,19 @@ class QCopilotDock(_BaseDockWidget):
         self._checkpoints = CheckpointManager()
         self._palette: ThemePalette = detect_qgis_theme()
 
-        self._threads: list[tuple[str, str]] = [("thread-1", "Chat 1")]
-        self._thread_counter = 1
-        self._current_thread_id = "thread-1"
-        self._thread_has_messages: dict[str, bool] = {"thread-1": False}
+        self._chat_store = chat_store or ChatStore()
+        self._project_key = ChatStore.project_key(_project_file_name())
+        self._thread_counter = 0
+        self._current_thread_id = ""
+        self._thread_has_messages: dict[str, bool] = {}
         self._attachments: list[dict[str, Any]] = []
         self._quotes: list[dict[str, str]] = []
-        self._stream_cards: dict[str, list[QWidget]] = {"thread-1": []}
+        self._stream_cards: dict[str, list[QWidget]] = {}
+        self._transcripts: dict[str, list[dict[str, Any]]] = {}
+        self._run_threads: dict[str, str] = {}
+        self._sending_thread = ""
+        self._sending_done = False
+        self._project_signals: list[tuple[Any, Any]] = []
         self._active_assistant_cards: dict[str, AssistantMessageCard] = {}
         self._active_tool_cards: dict[str, ToolExecutionCard] = {}
         self._thread_usage: dict[str, dict[str, Any]] = {}
@@ -647,6 +666,8 @@ class QCopilotDock(_BaseDockWidget):
         )
         self._wire_session_signals()
         self._build_ui()
+        self._load_project_chats()
+        self._connect_project_signals()
         self.apply_theme()
         self.refresh_counts()
 
@@ -678,12 +699,19 @@ class QCopilotDock(_BaseDockWidget):
         hdr_lay.addWidget(self._btn_new)
 
         self._cb_threads = QComboBox(hdr)
-        self._cb_threads.addItem("Chat 1", "thread-1")
+        self._cb_threads.setToolTip("Chats of this project. They are kept on this computer and come back when the project is opened.")
         self._cb_threads.currentIndexChanged.connect(self._on_thread_switched)
         hdr_lay.addWidget(self._cb_threads, 1)
 
+        self._btn_chat_menu = QToolButton(hdr)
+        self._btn_chat_menu.setText("⋯")
+        self._btn_chat_menu.setToolTip("Rename, export or delete this chat")
+        self._btn_chat_menu.clicked.connect(self._open_chat_menu)
+        hdr_lay.addWidget(self._btn_chat_menu)
+
         self._btn_undo = QPushButton("Undo", hdr)
-        self._btn_undo.setToolTip("Restore the QGIS project snapshot captured before the last AI write operation")
+        self._btn_undo.setToolTip("Put back what the AI changed in its last task. It shows what will change and asks first; "
+                                  "your own changes made after the AI stay.")
         self._btn_undo.setEnabled(False)
         self._btn_undo.clicked.connect(self._on_undo_clicked)
         hdr_lay.addWidget(self._btn_undo)
@@ -696,7 +724,6 @@ class QCopilotDock(_BaseDockWidget):
         self._thread_views: dict[str, tuple[QScrollArea, QWidget, QVBoxLayout]] = {}
         self._chat_host = QStackedWidget(root)
         self._stack.addWidget(self._chat_host)
-        self._ensure_thread_stream("thread-1")
         main_lay.addWidget(self._stack, 1)
 
         status_wrap = QHBoxLayout()
@@ -1003,6 +1030,9 @@ class QCopilotDock(_BaseDockWidget):
 
     def _append_stream_widget(self, widget: QWidget, thread_id: str | None = None) -> None:
         tid = thread_id or self._current_thread_id
+        if tid not in self._stream_cards:  # a chat of a project that is no longer open
+            widget.deleteLater()
+            return
         scroll, _cont, vlay = self._ensure_thread_stream(tid)
         self._thread_has_messages[tid] = True
         self._stream_cards.setdefault(tid, []).append(widget)
@@ -1011,19 +1041,243 @@ class QCopilotDock(_BaseDockWidget):
             self._chat_host.setCurrentWidget(scroll)
         idx = max(0, vlay.count() - 1)
         vlay.insertWidget(idx, widget)
-        QTimer.singleShot(25, lambda s=scroll: s.verticalScrollBar().setValue(s.verticalScrollBar().maximum()))
+        # The timer belongs to the chat view, so it goes away with it and never touches a deleted widget
+        timer = QTimer(scroll)
+        timer.setSingleShot(True)
+        bar = scroll.verticalScrollBar()
+        timer.timeout.connect(lambda: bar.setValue(bar.maximum()))
+        timer.timeout.connect(timer.deleteLater)
+        timer.start(25)
 
-    def _start_new_thread(self) -> None:
-        if self._session.is_running():
-            self._session.cancel_run()
-        self._thread_counter += 1
-        tid = f"thread-{self._thread_counter}"
-        title = f"Chat {self._thread_counter}"
-        self._threads.append((tid, title))
-        self._thread_has_messages[tid] = False
+    def _add_thread(self, tid: str, title: str, *, select: bool = True) -> None:
+        self._thread_has_messages.setdefault(tid, False)
+        self._stream_cards.setdefault(tid, [])
+        self._transcripts.setdefault(tid, [])
         self._ensure_thread_stream(tid)
         self._cb_threads.addItem(title, tid)
-        self._cb_threads.setCurrentIndex(self._cb_threads.count() - 1)
+        if select:
+            self._cb_threads.setCurrentIndex(self._cb_threads.count() - 1)
+
+    def _start_new_thread(self) -> None:
+        """Opens an empty chat. A task still running in another chat keeps running and answers in its own chat."""
+        self._thread_counter += 1
+        self._add_thread(f"chat-{uuid.uuid4().hex[:10]}", f"Chat {self._thread_counter}")
+
+    def _thread_of(self, run_id: str) -> str:
+        """The chat a run belongs to, so its answers never land in the chat that happens to be open."""
+        return self._run_threads.get(run_id) or self._sending_thread or self._current_thread_id
+
+    def _new_answer_card(self, thread_id: str) -> AssistantMessageCard:
+        card = AssistantMessageCard(self._palette)
+        card.action_chip_clicked.connect(lambda text, t=thread_id: self._submit_chip(t, text))
+        self._wire_card_quote_signals(card)
+        return card
+
+    def _record(self, thread_id: str, entry: dict[str, Any]) -> None:
+        if thread_id in self._transcripts:
+            self._transcripts[thread_id].append(entry)
+
+    # ---- Saved chats -------------------------------------------------------------------------------------
+
+    def _load_project_chats(self) -> None:
+        saved = self._chat_store.load(self._project_key)
+        self._thread_counter = 0
+        for chat in saved:
+            tid = str(chat.get("id"))
+            if tid in self._stream_cards:
+                continue
+            self._thread_counter += 1
+            self._add_thread(tid, str(chat.get("title") or f"Chat {self._thread_counter}"), select=False)
+            history = chat.get("history")
+            self._session.import_thread(tid, history if isinstance(history, list) else [])
+            for entry in chat.get("transcript") or []:
+                if isinstance(entry, dict):
+                    self._show_saved_entry(tid, entry)
+        if self._cb_threads.count():
+            self._cb_threads.setCurrentIndex(self._cb_threads.count() - 1)
+        else:
+            self._start_new_thread()
+
+    def _show_saved_entry(self, tid: str, entry: dict[str, Any]) -> None:
+        kind = str(entry.get("kind") or "")
+        text = str(entry.get("text") or "")
+        widget: QWidget
+        if kind == "user":
+            atts = [{"name": str(n)} for n in entry.get("attachments") or []]
+            quotes = [q for q in entry.get("quotes") or [] if isinstance(q, dict)]
+            widget = UserMessageBubble(text or "(Attachments)", atts, self._palette, quotes=quotes or None)
+        elif kind == "assistant":
+            card = self._new_answer_card(tid)
+            card.finalize_response(text, [], "done", {})
+            widget = card
+        elif kind == "error":
+            card = self._new_answer_card(tid)
+            card.set_markdown(f"**Connection / Execution Error**\n\n`{text}`")
+            widget = card
+        elif kind == "tool":
+            widget = QLabel(f"✓ {str(entry.get('label') or 'Tool step')}")
+            widget.setProperty("muted", True)
+            widget.setWordWrap(True)
+        else:
+            return
+        self._transcripts[tid].append(dict(entry))
+        self._wire_card_quote_signals(widget)
+        self._append_stream_widget(widget, tid)
+
+    def _chat_records(self) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for i in range(self._cb_threads.count()):
+            tid = str(self._cb_threads.itemData(i) or "")
+            transcript = self._transcripts.get(tid) or []
+            if not transcript:
+                continue
+            records.append(strip_images({
+                "id": tid,
+                "title": self._cb_threads.itemText(i),
+                "transcript": transcript,
+                "history": trim_history(strip_images(self._session.export_thread(tid))),
+            }))
+        return records
+
+    def _save_chats(self) -> None:
+        self._chat_store.save(self._project_key, self._chat_records())
+
+    def _drop_thread_view(self, tid: str) -> None:
+        view = self._thread_views.pop(tid, None)
+        if view is not None:
+            self._chat_host.removeWidget(view[0])
+            view[0].deleteLater()
+
+    def _clear_chats(self) -> None:
+        for tid in list(self._thread_views):
+            self._drop_thread_view(tid)
+            self._session.clear_thread(tid)
+        self._active_assistant_cards.clear()
+        self._active_tool_cards.clear()
+        self._cb_threads.blockSignals(True)
+        self._cb_threads.clear()
+        self._cb_threads.blockSignals(False)
+        for store in (self._stream_cards, self._transcripts, self._thread_has_messages, self._thread_usage):
+            store.clear()
+        self._current_thread_id = ""
+        self._stack.setCurrentIndex(0)
+        self._lbl_token_badge.setVisible(False)
+
+    def _connect_project_signals(self) -> None:
+        try:
+            from qgis.core import QgsProject
+        except ImportError:
+            return
+        proj = QgsProject.instance()
+        for name, slot in (("readProject", self._on_project_changed), ("cleared", self._on_project_changed),
+                           ("projectSaved", self._on_project_saved)):
+            sig = getattr(proj, name, None)
+            if sig is not None:
+                sig.connect(slot)
+                self._project_signals.append((sig, slot))
+
+    def _on_project_changed(self, *_args: Any) -> None:
+        """Another project was opened (or a new one started): show that project's chats."""
+        key = ChatStore.project_key(_project_file_name())
+        if key == self._project_key:
+            return
+        self._save_chats()
+        if self._session.is_running():
+            self._session.cancel_run()
+        self._checkpoints.clear()
+        self.refresh_counts()
+        self._clear_chats()
+        self._project_key = key
+        self._load_project_chats()
+
+    def _on_project_saved(self) -> None:
+        """Save As keeps the chats: they now belong to the new file too (and leave the 'unsaved' list)."""
+        key = ChatStore.project_key(_project_file_name())
+        if key == self._project_key:
+            return
+        old = self._project_key
+        self._project_key = key
+        self._save_chats()
+        if old == UNSAVED:
+            self._chat_store.save(UNSAVED, [])
+
+    def _open_chat_menu(self) -> None:
+        tid = self._current_thread_id
+        menu = QMenu(self)
+        menu.addAction("Rename...").triggered.connect(lambda _c=False, t=tid: self._rename_chat(t))
+        menu.addAction("Export to Markdown...").triggered.connect(lambda _c=False, t=tid: self._export_chat(t))
+        menu.addSeparator()
+        menu.addAction("Delete").triggered.connect(lambda _c=False, t=tid: self._delete_chat(t))
+        pos = self._btn_chat_menu.mapToGlobal(self._btn_chat_menu.rect().bottomLeft())
+        fn = getattr(menu, "exec", None) or getattr(menu, "exec_", None)
+        if callable(fn):
+            fn(pos)
+
+    def _rename_chat(self, tid: str, title: str | None = None) -> None:
+        idx = self._cb_threads.findData(tid)
+        if idx < 0:
+            return
+        if title is None:
+            title, ok = QInputDialog.getText(self, "Rename Chat", "Chat name:", text=self._cb_threads.itemText(idx))
+            if not ok:
+                return
+        clean = " ".join(str(title or "").split())[:80]
+        if clean:
+            self._cb_threads.setItemText(idx, clean)
+            self._save_chats()
+
+    def _delete_chat(self, tid: str, *, confirm: bool = True) -> None:
+        idx = self._cb_threads.findData(tid)
+        if idx < 0:
+            return
+        if self._session.is_running() and tid in self._run_threads.values():
+            self._lbl_status.setText("Stop the task in this chat before deleting it.")
+            return
+        if confirm:
+            yes = qt_enum(QMessageBox, "StandardButton.Yes", "Yes")
+            no = qt_enum(QMessageBox, "StandardButton.No", "No")
+            answer = QMessageBox.question(self, "Delete Chat",
+                                          f"Delete the chat '{self._cb_threads.itemText(idx)}'? It cannot be brought back.",
+                                          yes | no, no)
+            if answer != yes:
+                return
+        self._drop_thread_view(tid)
+        for store in (self._stream_cards, self._transcripts, self._thread_has_messages, self._thread_usage):
+            store.pop(tid, None)
+        self._session.clear_thread(tid)
+        self._cb_threads.removeItem(idx)
+        if self._cb_threads.count() == 0:
+            self._start_new_thread()
+        self._save_chats()
+
+    def chat_markdown(self, tid: str) -> str:
+        idx = self._cb_threads.findData(tid)
+        title = self._cb_threads.itemText(idx) if idx >= 0 else "Chat"
+        lines = [f"# {title}", ""]
+        for entry in self._transcripts.get(tid) or []:
+            kind, text = entry.get("kind"), str(entry.get("text") or "")
+            if kind == "user":
+                lines += [f"**You:** {text}", ""]
+            elif kind == "assistant":
+                lines += [f"**Q-Copilot:** {text}", ""]
+            elif kind == "tool":
+                lines += [f"- {entry.get('label') or 'Tool step'}", ""]
+            elif kind == "error":
+                lines += [f"> Error: {text}", ""]
+        return "\n".join(lines).rstrip() + "\n"
+
+    def _export_chat(self, tid: str) -> None:
+        idx = self._cb_threads.findData(tid)
+        name = re.sub(r"[^\w\- ]+", "", self._cb_threads.itemText(idx) if idx >= 0 else "").strip() or "chat"
+        path, _ = QFileDialog.getSaveFileName(self, "Export Chat", f"{name}.md", "Markdown (*.md)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(self.chat_markdown(tid), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export Chat", f"The chat could not be saved: {exc}")
+            return
+        self._lbl_status.setText(f"Chat exported to {path}")
 
     def _on_thread_switched(self, idx: int) -> None:
         if idx < 0:
@@ -1075,44 +1329,43 @@ class QCopilotDock(_BaseDockWidget):
 
         QTimer.singleShot(0, self.refresh_counts)
 
+    def _confirm_undo(self, text: str) -> bool:
+        yes = qt_enum(QMessageBox, "StandardButton.Yes", "Yes")
+        no = qt_enum(QMessageBox, "StandardButton.No", "No")
+        return QMessageBox.question(self, "Q-Copilot — Undo", text, yes | no, no) == yes
+
     def _on_undo_clicked(self) -> None:
-        if hasattr(self, "_session") and self._session is not None and self._session.is_running():
+        if self._session.is_running():
             self._lbl_status.setText("Wait for the active run to finish or click Stop before undoing.")
             return
-
-        ok, msg = self._checkpoints.restore()
-        if ok:
-            try:
-                if self._iface is not None and hasattr(self._iface, "mapCanvas"):
-                    mc = self._iface.mapCanvas()
-                    if mc is not None:
-                        if hasattr(mc, "refreshAllLayers"):
-                            mc.refreshAllLayers()
-                        elif hasattr(mc, "refresh"):
-                            mc.refresh()
-                if self._iface is not None and hasattr(self._iface, "layerTreeView"):
-                    ltv = self._iface.layerTreeView()
-                    if ltv is not None:
-                        if hasattr(ltv, "refreshLayerSymbology"):
-                            from qgis.core import QgsProject
-
-                            proj = QgsProject.instance()
-                            if proj is not None and hasattr(proj, "mapLayers"):
-                                for lid in list(proj.mapLayers().keys()):
-                                    try:
-                                        ltv.refreshLayerSymbology(lid)
-                                    except Exception as sym_exc:
-                                        _LOG.debug("Layer symbology refresh skipped for %s: %s", lid, sym_exc)
-                        if hasattr(ltv, "viewport") and ltv.viewport() is not None:
-                            ltv.viewport().update()
-            except Exception as exc:
-                _LOG.debug("Canvas/layer tree refresh after undo failed: %s", exc)
-
+        plan = self._checkpoints.plan_undo()
+        if plan is None:
+            self._lbl_status.setText("Nothing to undo.")
+            self.refresh_counts()
+            return
+        kept = "".join(f"\n• {k}" for k in plan.kept)
+        if not plan.steps:
+            self._checkpoints.discard(plan.checkpoint_id)
+            self.refresh_counts()
+            QMessageBox.information(self, "Q-Copilot — Undo", "Nothing to put back for the last AI task: what it changed "
+                                    "was changed again after it, or is already back." + (f"\n\nLeft as they are:{kept}" if kept else ""))
+            return
+        text = "Undo will put back what the AI changed in its last task:" + "".join(f"\n• {c}" for c in plan.changes)
+        if kept:
+            text += f"\n\nLeft as they are:{kept}"
+        if not self._confirm_undo(f"{text}\n\n{plan.note}\n\nUndo now?"):
+            return
+        ok, msg = self._checkpoints.apply_undo(plan)
+        try:
+            if self._iface is not None and hasattr(self._iface, "mapCanvas") and self._iface.mapCanvas() is not None:
+                self._iface.mapCanvas().refreshAllLayers()
+        except RuntimeError as exc:
+            _LOG.debug("Canvas refresh after undo failed: %s", exc)
         self.refresh_counts()
         if ok:
             self._lbl_status.setText(msg)
         else:
-            QMessageBox.information(self, "Q-Copilot — Undo", msg)
+            QMessageBox.warning(self, "Q-Copilot — Undo", msg)
 
     def _open_plus_menu(self) -> None:
         menu = QMenu(self)
@@ -1431,10 +1684,21 @@ class QCopilotDock(_BaseDockWidget):
         self._dispatch_prompt(txt, consume_composer=True)
 
     def submit_external_prompt(self, text: str) -> None:
-        """Submits a prompt from the composer, a clickable Action Chip, or QGIS Locator (`geo <prompt>`)."""
+        """Sends a prompt from the QGIS Locator (`geo <prompt>`) without touching what is typed or attached."""
         if self._session.is_running():
+            self._lbl_status.setText("Wait for the current task to finish, or click Stop.")
             return
-        self._dispatch_prompt(str(text or "").strip(), consume_composer=True)
+        self._dispatch_prompt(str(text or "").strip(), consume_composer=False, explicit_quotes=[])
+
+    def _submit_chip(self, thread_id: str, text: str) -> None:
+        """A suggestion chip continues the chat it belongs to, and leaves the composer as it is."""
+        if self._session.is_running():
+            self._lbl_status.setText("Wait for the current task to finish, or click Stop.")
+            return
+        idx = self._cb_threads.findData(thread_id)
+        if idx >= 0:
+            self._cb_threads.setCurrentIndex(idx)
+        self._dispatch_prompt(str(text or "").strip(), consume_composer=False, explicit_quotes=[])
 
     def _dispatch_prompt(
         self,
@@ -1464,12 +1728,18 @@ class QCopilotDock(_BaseDockWidget):
         tid = self._current_thread_id
         if not self._thread_has_messages.get(tid, False):
             short_t = (prompt[:28] + "…") if len(prompt) > 28 else (prompt or "Quote")
-            cur_i = self._cb_threads.currentIndex()
+            cur_i = self._cb_threads.findData(tid)
             if cur_i >= 0:
                 self._cb_threads.setItemText(cur_i, short_t)
 
         bubble = UserMessageBubble(prompt or "(Attachments)", atts, self._palette, quotes=quotes)
         self._append_stream_widget(bubble, tid)
+        self._record(tid, {
+            "kind": "user",
+            "text": prompt,
+            "quotes": [{"source": str(q.get("source") or ""), "text": str(q.get("text") or "")[:600]} for q in quotes[:3]],
+            "attachments": [str(a.get("name") or "attachment") for a in atts],
+        })
 
         self._update_send_button_visual(True)
         self._run_started_t0 = time.monotonic()
@@ -1478,14 +1748,20 @@ class QCopilotDock(_BaseDockWidget):
         self._run_timer.start()
         perm = str(self._cb_perm.currentData() or self._settings.permission_mode)
         eff = str(self._cb_effort.currentData() or self._settings.effort_level)
-        self._session.send_message(
-            prompt,
-            thread_id=tid,
-            attachments=atts,
-            quotes=quotes,
-            permission_mode=perm,
-            effort=eff,
-        )
+        self._sending_thread, self._sending_done = tid, False
+        try:
+            run_id = self._session.send_message(
+                prompt,
+                thread_id=tid,
+                attachments=atts,
+                quotes=quotes,
+                permission_mode=perm,
+                effort=eff,
+            )
+        finally:
+            self._sending_thread = ""
+        if run_id and not self._sending_done:
+            self._run_threads[str(run_id)] = tid
 
     def shutdown_dock(self) -> None:
         """Disconnects all Qt slots before widget deletion so daemon worker threads never hit freed C++ QObjects."""
@@ -1507,6 +1783,13 @@ class QCopilotDock(_BaseDockWidget):
                 sig.disconnect(slot)
             except Exception:
                 _LOG.debug("Signal disconnect skipped during unload")
+
+        for sig, slot in self._project_signals:
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError) as exc:
+                _LOG.debug("Project signal disconnect skipped during unload: %s", exc)
+        self._project_signals.clear()
 
         if hasattr(self, "_checkpoints") and self._checkpoints is not None and hasattr(self._checkpoints, "cleanup"):
             try:
@@ -1597,23 +1880,27 @@ class QCopilotDock(_BaseDockWidget):
             self._lbl_status.setText(status_line)
 
     def _on_token_received(self, run_id: str, delta: str) -> None:
+        tid = self._thread_of(run_id)
+        if tid not in self._stream_cards:
+            return
         card = self._active_assistant_cards.get(run_id)
         if card is None:
-            card = AssistantMessageCard(self._palette)
-            card.action_chip_clicked.connect(self.submit_external_prompt)
-            self._wire_card_quote_signals(card)
+            card = self._new_answer_card(tid)
             self._active_assistant_cards[run_id] = card
-            self._append_stream_widget(card)
+            self._append_stream_widget(card, tid)
         card.append_delta(delta)
 
     def _on_tool_started(self, run_id: str, tc_id: str, tool_name: str, args: object) -> None:
         self._active_assistant_cards.pop(run_id, None)
+        tid = self._thread_of(run_id)
         parsed = args if isinstance(args, dict) else {}
-        tcard = ToolExecutionCard(tool_name, parsed, self._palette)
-        self._wire_card_quote_signals(tcard)
-        self._active_tool_cards[tc_id] = tcard
-        self._append_stream_widget(tcard)
         human_s = humanize_tool_call(tool_name, parsed)
+        if tid in self._stream_cards:
+            tcard = ToolExecutionCard(tool_name, parsed, self._palette)
+            self._wire_card_quote_signals(tcard)
+            self._active_tool_cards[tc_id] = tcard
+            self._append_stream_widget(tcard, tid)
+            self._record(tid, {"kind": "tool", "label": human_s})
         self._active_status_base = f"{human_s}..."
         if self._run_timer.isActive():
             self._tick_active_run_timer()
@@ -1626,11 +1913,11 @@ class QCopilotDock(_BaseDockWidget):
             tcard.mark_finished(result)
         self.refresh_counts()
 
-    def _on_approval_needed(self, _run_id: str, tc_id: str, tool_name: str, args: object, question: object) -> None:
+    def _on_approval_needed(self, run_id: str, tc_id: str, tool_name: str, args: object, question: object) -> None:
         parsed = args if isinstance(args, dict) else {}
         acard = ApprovalRequestCard(tc_id, tool_name, parsed, question)
         acard.decision_submitted.connect(self._session.submit_approval)
-        self._append_stream_widget(acard)
+        self._append_stream_widget(acard, self._thread_of(run_id))
         human_s = humanize_tool_call(tool_name, parsed)
         prefix = "Waiting for approval"
         self._active_status_base = f"{prefix}: {human_s}"
@@ -1639,11 +1926,11 @@ class QCopilotDock(_BaseDockWidget):
         else:
             self._lbl_status.setText(self._active_status_base)
 
-    def _on_question_needed(self, _run_id: str, tc_id: str, args: object) -> None:
+    def _on_question_needed(self, run_id: str, tc_id: str, args: object) -> None:
         parsed = args if isinstance(args, dict) else {}
         qcard = AskUserQuestionCard(tc_id, parsed)
         qcard.answer_submitted.connect(self._session.submit_question_answer)
-        self._append_stream_widget(qcard)
+        self._append_stream_widget(qcard, self._thread_of(run_id))
         self._active_status_base = "Waiting for your answer..."
         if self._run_timer.isActive():
             self._tick_active_run_timer()
@@ -1657,8 +1944,15 @@ class QCopilotDock(_BaseDockWidget):
         if not st_dict.get("elapsed_sec") and self._run_started_t0 > 0.0:
             st_dict["elapsed_sec"] = round(max(0.01, time.monotonic() - self._run_started_t0), 2)
         self._run_started_t0 = 0.0
+        try:
+            self._checkpoints.mark_end_of_run()
+        except RuntimeError as exc:
+            _LOG.debug("Undo end state not written: %s", exc)
 
-        tid = str(st_dict.get("thread_id") or self._current_thread_id)
+        tid = str(st_dict.get("thread_id") or self._thread_of(run_id))
+        if self._sending_thread:
+            self._sending_done = True
+        self._run_threads.pop(run_id, None)
         in_t = int(st_dict.get("input_tokens", 0) or 0)
         out_t = int(st_dict.get("output_tokens", 0) or 0)
         if in_t or out_t or st_dict.get("elapsed_sec"):
@@ -1682,13 +1976,16 @@ class QCopilotDock(_BaseDockWidget):
 
         chips = st_dict.get("next_actions") if isinstance(st_dict.get("next_actions"), list) else []
         card = self._active_assistant_cards.pop(run_id, None)
-        if card is None and (final_text.strip() or chips):
-            card = AssistantMessageCard(self._palette)
-            card.action_chip_clicked.connect(self.submit_external_prompt)
-            self._wire_card_quote_signals(card)
-            self._append_stream_widget(card)
+        own_chat = tid in self._stream_cards
+        if card is None and own_chat and (final_text.strip() or chips):
+            card = self._new_answer_card(tid)
+            self._append_stream_widget(card, tid)
         if card is not None:
             card.finalize_response(final_text, chips, status, st_dict)
+        if own_chat:
+            if final_text.strip():
+                self._record(tid, {"kind": "assistant", "text": final_text})
+            self._save_chats()
         self._update_send_button_visual(False)
         el_s = f" · {format_duration(float(st_dict.get('elapsed_sec', 0.0)))}" if st_dict.get("elapsed_sec") else ""
         if status == "done":
@@ -1706,11 +2003,13 @@ class QCopilotDock(_BaseDockWidget):
             self._lbl_status.setText(f"Stopped ({status}){el_s}")
         self.refresh_counts()
 
-    def _on_error_occurred(self, _run_id: str, err_msg: str) -> None:
+    def _on_error_occurred(self, run_id: str, err_msg: str) -> None:
         if self._run_timer.isActive():
             self._run_timer.stop()
+        tid = self._thread_of(run_id)
         ecard = AssistantMessageCard(self._palette)
         self._wire_card_quote_signals(ecard)
         ecard.set_markdown(f"**Connection / Execution Error**\n\n`{err_msg}`")
-        self._append_stream_widget(ecard)
+        self._append_stream_widget(ecard, tid)
+        self._record(tid, {"kind": "error", "text": str(err_msg)})
         self._lbl_status.setText("Error — check message above")

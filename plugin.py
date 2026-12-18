@@ -16,7 +16,7 @@ import os
 from typing import Any
 
 from qgis.core import QgsLocatorFilter, QgsLocatorResult
-from qgis.PyQt.QtCore import QTimer, Qt
+from qgis.PyQt.QtCore import QCoreApplication, QTimer, Qt
 from qgis.PyQt.QtGui import QIcon, QKeySequence
 try:
     from qgis.PyQt.QtGui import QAction
@@ -91,6 +91,7 @@ class QCopilotPlugin:
         self.action_profiles: QAction | None = None
         self.action_about: QAction | None = None
         self.locator_filter: QCopilotLocatorFilter | None = None
+        self._unloading = False
 
     def _plugin_icon(self) -> QIcon:
         for candidate in ("icon_64.png", "logo.png"):
@@ -132,8 +133,8 @@ class QCopilotPlugin:
             for act in (self.action_toggle, self.action_folders, self.action_data, self.action_profiles, self.action_about):
                 self.iface.addPluginToMenu(self.MENU_NAME, act)
 
-            # Create and dock panel on the right side
-            self._ensure_dock(visible=True)
+            # Create and dock the panel on the right side; it opens only if the user left it open last time
+            self._ensure_dock(visible=self.settings.panel_open)
 
             # Register QGIS Locator filter (`geo <prompt>`) — parent MUST be None because QgsLocator owns & deletes it
             if hasattr(self.iface, "registerLocatorFilter"):
@@ -153,10 +154,20 @@ class QCopilotPlugin:
                 self.iface.addTabifiedDockWidget(right_area, self.dock, raiseTab=visible)
             elif main_win is not None and right_area is not None:
                 main_win.addDockWidget(right_area, self.dock)
+            if not visible:
+                self.dock.hide()
+            self.dock.visibilityChanged.connect(self._remember_panel)
         if visible:
             self.dock.show()
             self.dock.raise_()
         return self.dock
+
+    def _remember_panel(self, _visible: bool) -> None:
+        """Remembers whether the user left the panel open. A panel only covered by another tab still counts as
+        open (it is not hidden), and nothing is recorded while QGIS or the plugin shuts down."""
+        if self._unloading or self.dock is None or QCoreApplication.closingDown():
+            return
+        self.settings.panel_open = not self.dock.isHidden()
 
     def _sync_toggle_action(self, visible: bool) -> None:
         if self.action_toggle is not None:
@@ -190,6 +201,7 @@ class QCopilotPlugin:
         dock.submit_external_prompt(prompt)
 
     def unload(self) -> None:
+        self._unloading = True
         if self.locator_filter is not None and self.iface is not None and hasattr(self.iface, "deregisterLocatorFilter"):
             try:
                 self.iface.deregisterLocatorFilter(self.locator_filter)

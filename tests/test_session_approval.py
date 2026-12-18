@@ -42,6 +42,9 @@ class _Settings:
     def active_profile(self):
         return profiles.ProviderProfile(id="t", name="t", provider_kind="local", base_url="http://127.0.0.1:9/v1", model="m")
 
+    def ready_profile(self):
+        return self.active_profile()
+
 
 @unittest.skipIf(start_qgis() is None, "needs a headless QGIS (python-qgis)")
 class ChatTestCase(unittest.TestCase):
@@ -49,6 +52,7 @@ class ChatTestCase(unittest.TestCase):
 
     def setUp(self):
         self.ran, self.asked, self.shown, self.offered, self.payloads = [], [], [], [], []
+        self.sent = []  # the messages of every request to the model
         self.registry = reg.ToolRegistry()
         files = {"action": {"type": "string", "enum": ["rename", "delete"]}, "path": TEXT}
         self.registry.register(reg.ToolSpec(
@@ -71,19 +75,27 @@ class ChatTestCase(unittest.TestCase):
         session = se.QCopilotSession(settings=_Settings(mode), registry=self.registry, context_provider=dict,
                                      on_before_first_write=lambda *_a: None)
         self.addCleanup(session.shutdown)
+        self.session = session
+        # a call is (tool, arguments), or a list of them that the model sends in one message
         replies = [{"role": "assistant", "content": "", "tool_calls": [
-            {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
-            for i, (name, args) in enumerate(calls)]
+            {"id": f"c{i}-{j}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            for j, (name, args) in enumerate(call if isinstance(call, list) else [call])]}
+            for i, call in enumerate(calls)]
         answers, results, finished = iter(answers), [], []
 
-        def stream(_run, _profile, _messages, tools, *_rest):
+        def stream(_run, _profile, messages, tools, *_rest):
             self.offered.append({t["function"]["name"] for t in tools})
+            self.sent.append(json.loads(json.dumps(messages, default=str)))
             return {"assistant_message": replies.pop(0) if replies else {"role": "assistant", "content": "Done."}}
 
         def user(_run, tc_id, _tool, args, question):
             self.asked.append(question)
             self.shown.append(args)
-            session.submit_approval(tc_id, next(answers, "allow_once"))
+            answer = next(answers, "allow_once")
+            if answer == "stop":  # the user clicks Stop while the question is open
+                session.cancel_run()
+            else:
+                session.submit_approval(tc_id, answer)
 
         session.approval_needed.connect(user)
         session.question_needed.connect(lambda _run, tc_id, _args: session.submit_question_answer(tc_id, "stop"))
@@ -97,6 +109,7 @@ class ChatTestCase(unittest.TestCase):
                 QCoreApplication.processEvents()
                 time.sleep(0.01)
         self.assertTrue(finished, "the run did not finish")
+        self.status = finished[0][1]
         return results
 
 

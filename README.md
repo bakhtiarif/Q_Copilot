@@ -12,7 +12,7 @@
 
 ## Installation
 1. **Get the plugin.** In QGIS, open **Plugins -> Manage and Install Plugins...** and search for *Q-Copilot*. If it is not listed, download the ZIP from its [page in the QGIS plugin repository](https://plugins.qgis.org/plugins/q_copilot/), then use **Install from ZIP** in the same dialog. Do not install the **Code -> Download ZIP** file from GitHub: its folder name is not a valid plugin name.
-2. **Open the panel** from the toolbar, from **Plugins -> Q-Copilot**, or with `Ctrl+Shift+G`.
+2. **Open the panel** from the toolbar, from **Plugins -> Q-Copilot**, or with `Ctrl+Shift+G`. It opens by itself the first time; after that it opens when QGIS starts only if you left it open.
 3. **Connect an AI model**, as described below.
 
 ## Connect an AI model
@@ -36,6 +36,8 @@ Small local models make more mistakes with tools than large ones, and speed depe
 ### Model options
 - **Supports Function Tools** must be on, and the model must support it, for the AI to work in QGIS instead of only answering in text.
 - **Image Vision** sends map renders and attached images to the model. Turn it off for text-only models.
+- **Temperature** set to *Default* sends no temperature, so the provider's default applies; some models accept no other value. **Max Tokens** 0 sends no limit.
+- **Base URL** must start with `https://` for an internet address. `http://` is accepted only for this computer and the local network, because the key and the chat would otherwise travel unencrypted.
 
 ## Using Q-Copilot
 Type a request and press `Enter`. Type `@` to mention a layer, or drag layers from the **Layers** panel into the message. You can also type `geo <request>` in the QGIS Locator Bar (`Ctrl+K`).
@@ -63,7 +65,10 @@ Controls under the message box:
 - **Existing files and GeoPackage tables** are not replaced by an export, a saved style, a text file, a Processing output, or a copied or moved file, unless overwriting is explicitly requested. Exporting to an existing GeoPackage adds a table and leaves the other tables alone. Files that the AI deletes go to the Recycle Bin (Trash).
 - **Quality checks (GeoQC)** end with a verdict: PASS, FAIL, or PARTIAL when no error was found but not everything could be checked. Repairs go to a new layer, and doubtful places are pinned in `QC_Review_<layer>` for you to check. Road repair also splits roads where they cross. It cannot tell a flyover from a junction, so check those pins.
 - **Your layouts and styles** are kept too. A new print layout gets a number behind its name when that name is taken. Styling and labelling change only the settings you ask for, so your classes and other settings stay. Thematic maps draw every feature: empty values as *No data* and values past the colour limit as *Other values*. The layer order changes only when you ask for it.
-- **Undo** restores the project as it was before the last AI change. It does not revert edits already saved to a file or database, or delete exported files. Keep a backup of important data.
+- **Undo** puts back what the AI changed in its last task: layers it added or removed (with the same layer IDs, so joins, map themes and layouts keep working), the style, filter, name, visibility and CRS of layers, print layouts, and the project CRS. It first lists what will change and asks. What you changed yourself after the AI stays as it is, and each click goes back one AI task. Unsaved edits in layers are not touched (undo those with `Ctrl+Z`), and edits already saved to a file or database, exported files and deleted files are not reverted. Keep a backup of important data.
+- **Stop** ends the task at once, also during a long Processing tool or while the model is still answering. **Deny** on a question is final: the AI does not try that step another way, and tells you what was not done.
+- **When the provider is busy** (HTTP 429, 502, 503 or 504), Q-Copilot waits and tries again, up to 3 times. A setting that the model does not accept, such as temperature, is left out and the request is sent again. An answer cut off by the model's length limit says so.
+- **Chats are kept per project** on this computer, in your QGIS profile folder, and come back when you open the project. Use **⋯** next to the chat list to rename a chat, export it to Markdown, or delete it. Images are not kept in saved chats. A task keeps running and answers in its own chat while you open another chat. Links in answers open in your browser; a link to a file opens its folder.
 - **Python code written by the AI** runs only after you have seen it. It opens in the QGIS Python Console editor for you to review and run. The only exceptions are Processing tools that can run code themselves, such as *Advanced Python field calculator* and the GDAL *Raster calculator*: Q-Copilot shows the code and asks first.
 
 ## Where your data is processed
@@ -80,13 +85,14 @@ Controls under the message box:
 
 - **Ask mode is not a privacy setting.** It prevents changes, but what the AI reads is still sent to the model.
 - **For confidential data**, use a local model on your own computer. Basemaps, geocoding, OpenStreetMap, STAC and open datasets still contact their own online services, so avoid those tools too.
-- **API keys are saved in your QGIS user settings without encryption.** On a shared computer, use a separate user account and a key you can revoke.
+- **API keys are saved encrypted in QGIS Authentication**, protected by the QGIS master password: QGIS asks for it the first time a key is saved or used in a session. Keys saved by an older version are moved there the first time they are used. If QGIS Authentication is not available, the key is kept unencrypted in your QGIS user settings, and Q-Copilot tells you so. On a shared computer, use a separate user account and a key you can revoke.
 
 ## Troubleshooting
 | Problem | What to do |
 |---|---|
 | *Profile ... is incomplete* | Open **API Profiles** and fill in the API key and model. |
-| Connection test fails | Check the key, Base URL and model ID, and your credit with the provider. Behind a proxy, set it in **Settings -> Options -> Network**. |
+| Connection test fails | Check the key, Base URL and model ID, and your credit with the provider. Behind a proxy, set it in **Settings -> Options -> Network**. Q-Copilot uses that proxy, except for addresses on this computer and the local network and those in its exclusion list. |
+| *could not be read from QGIS Authentication* | Enter the QGIS master password when QGIS asks for it, or type the key again in **API Profiles**. |
 | A local model does not respond | Start the model server, and check that the Base URL ends in `/v1` and the model is downloaded. |
 | The AI only describes steps, or the task is marked *Incomplete* | Use a model with tool calling and turn on **Supports Function Tools**. |
 | A tool *requires write permission* | Switch **Permission** from *Ask* to *Careful*. |

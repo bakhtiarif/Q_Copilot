@@ -236,8 +236,11 @@ class ProviderProfilesDialog(QDialog):
 
         num_row = QHBoxLayout()
         self._sp_temp = QDoubleSpinBox(self)
-        self._sp_temp.setRange(0.0, 2.0)
+        self._sp_temp.setRange(-0.05, 2.0)  # the lowest value means "not sent": the model's own default
         self._sp_temp.setSingleStep(0.05)
+        self._sp_temp.setSpecialValueText("Default")
+        self._sp_temp.setToolTip("Default: Q-Copilot does not send a temperature, so the model's own default applies. "
+                                 "Some models accept no other value.")
         self._sp_temp.valueChanged.connect(self._sync_current_from_fields)
         self._sp_max = QSpinBox(self)
         self._sp_max.setRange(0, 131072)
@@ -325,10 +328,13 @@ class ProviderProfilesDialog(QDialog):
             self._cb_kind.setCurrentIndex(k_idx)
             self._ed_url.setText(prof.base_url)
             self._ed_key.setText(prof.api_key)
+            self._ed_key.setPlaceholderText(
+                "Saved in QGIS Authentication (type a new key to replace it)" if prof.key_stored and not prof.api_key
+                else "API Key (optional for localhost Ollama/vLLM)")
             self._cb_model.setEditText(prof.model)
             self._chk_vision.setChecked(bool(prof.supports_vision))
             self._chk_tools.setChecked(bool(prof.supports_tools))
-            self._sp_temp.setValue(float(prof.temperature))
+            self._sp_temp.setValue(self._sp_temp.minimum() if prof.temperature is None else float(prof.temperature))
             self._sp_max.setValue(int(prof.max_tokens))
         finally:
             self._loading = False
@@ -352,7 +358,8 @@ class ProviderProfilesDialog(QDialog):
         prof.model = self._cb_model.currentText().strip()
         prof.supports_vision = self._chk_vision.isChecked()
         prof.supports_tools = self._chk_tools.isChecked()
-        prof.temperature = float(self._sp_temp.value())
+        temp = float(self._sp_temp.value())
+        prof.temperature = None if temp < 0.0 else temp
         prof.max_tokens = int(self._sp_max.value())
         row = self._list.currentRow()
         it = self._list.item(row)
@@ -427,6 +434,7 @@ class ProviderProfilesDialog(QDialog):
             self._lbl_test.setText(f"URL Error: {err}")
             return
         snap = ProviderProfile.from_dict(prof.to_dict())
+        snap.api_key = self._settings.profile_key(prof)
         net_cfg = capture_qgis_net_config()
         self._lbl_test.setText(f"Fetching `/models` from {snap.name}...")
 
@@ -454,10 +462,11 @@ class ProviderProfilesDialog(QDialog):
         if err:
             self._lbl_test.setText(f"Validation error: {err}")
             return
-        if prof.requires_api_key and not prof.api_key:
+        snap = ProviderProfile.from_dict(prof.to_dict())
+        snap.api_key = self._settings.profile_key(prof)
+        if prof.requires_api_key and not snap.api_key:
             self._lbl_test.setText("Please enter an API Key before testing.")
             return
-        snap = ProviderProfile.from_dict(prof.to_dict())
         net_cfg = capture_qgis_net_config()
         self._lbl_test.setText(f"Testing connection to {snap.name} ({snap.model})...")
 
@@ -501,7 +510,11 @@ class ProviderProfilesDialog(QDialog):
             if err:
                 QMessageBox.warning(self, "Invalid Base URL", err)
                 return
-        self._settings.save_provider_profiles(self._profiles)
+        plain = self._settings.save_provider_profiles(self._profiles)
+        if plain:
+            QMessageBox.warning(self, "API Key Not Encrypted",
+                                "QGIS Authentication is not available (or the master password was not entered), so the "
+                                f"API key of {', '.join(plain)} is kept unencrypted in the QGIS settings.")
         if cur is not None:
             self._settings.active_profile_id = cur.id
         self._settings.custom_instructions = self._ed_custom.toPlainText().strip()

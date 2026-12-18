@@ -14,6 +14,8 @@ import uuid
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .compat import is_local_host
+
 _KEY_PATTERNS = (
     re.compile(r"\bsk-or-v1-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
@@ -68,6 +70,7 @@ def validate_base_url(base_url: str) -> str | None:
     Validates an OpenAI-compatible API endpoint URL.
     Allows public HTTPS endpoints and HTTP/HTTPS localhost or private LAN servers (Ollama, vLLM, LM Studio),
     while strictly blocking link-local / cloud metadata SSRF addresses via `ipaddress.is_link_local`.
+    Plain http is refused for internet addresses: the API key and the chat would travel unencrypted.
     """
     raw = str(base_url or "").strip()
     if not raw:
@@ -88,7 +91,10 @@ def validate_base_url(base_url: str) -> str | None:
         if ip.is_link_local or str(ip) == "100.100.100.200":
             return "Link-local / cloud metadata IP addresses are blocked for security."
     except ValueError:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 81)
+        logging.getLogger("q_copilot").debug("Base URL host %s is a name, not an IP address", host)
+    if parsed.scheme.lower() == "http" and not is_local_host(host):
+        return ("Use https:// for an internet address: with http:// the API key and the chat would travel unencrypted. "
+                "http:// is only allowed for this computer and the local network.")
     return None
 
 
@@ -102,8 +108,9 @@ class ProviderProfile:
     model: str = "google/gemini-2.5-flash"
     supports_vision: bool = True
     supports_tools: bool = True
-    temperature: float = 0.1
-    max_tokens: int = 0
+    temperature: float | None = None  # None: not sent, the provider's default applies (some models accept no other)
+    max_tokens: int = 0  # 0: not sent
+    key_stored: bool = False  # the key is in QGIS Authentication; `api_key` is filled only when it is needed
 
     def __post_init__(self) -> None:
         if not self.base_url:
@@ -122,7 +129,7 @@ class ProviderProfile:
             return False
         if not str(self.model or "").strip():
             return False
-        if self.requires_api_key and not str(self.api_key or "").strip():
+        if self.requires_api_key and not (str(self.api_key or "").strip() or self.key_stored):
             return False
         return True
 
@@ -165,9 +172,19 @@ class ProviderProfile:
             model=str(raw.get("model") or "").strip(),
             supports_vision=bool(raw.get("supports_vision", True)),
             supports_tools=bool(raw.get("supports_tools", True)),
-            temperature=float(raw.get("temperature", 0.1) or 0.1),
+            temperature=_optional_float(raw.get("temperature")),
             max_tokens=int(raw.get("max_tokens", 0) or 0),
+            key_stored=bool(raw.get("key_stored", False)),
         )
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def default_provider_profiles() -> list[ProviderProfile]:

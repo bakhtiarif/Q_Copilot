@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 
 import gc
+import ipaddress
 import os
 import pathlib
 import re
@@ -171,7 +172,11 @@ def run_processing_safe(alg_id: str, params: dict[str, Any], project: Any = None
         except Exception:
             logging.getLogger("q_copilot").debug("Feedback signal hook skipped in %s", __name__)
 
-    res = processing.run(alg_id, params, context=ctx, feedback=fb)
+    alg = _threadable_algorithm(alg_id)
+    if alg is not None:
+        res = _run_as_task(alg, params, ctx, fb)
+    else:
+        res = processing.run(alg_id, params, context=ctx, feedback=fb)
     if is_run_cancelled():
         raise RuntimeError(f"Processing `{alg_id}` cancelled by user.")
 
@@ -185,6 +190,91 @@ def run_processing_safe(alg_id: str, params: dict[str, Any], project: Any = None
                     except Exception:
                         logging.getLogger("q_copilot").debug("takeMapLayer skipped in %s", __name__)
     return res
+
+
+def _threadable_algorithm(alg_id: str) -> Any:
+    """The algorithm when it can run as a QGIS task (as the Processing dialog runs it), else None."""
+    if not is_main_qt_thread():
+        return None
+    try:
+        import qgis.core as qcore
+        from qgis.core import QgsApplication, QgsProcessingAlgorithm
+    except ImportError:
+        return None
+    if not hasattr(qcore, "QgsProcessingAlgRunnerTask"):
+        return None
+    alg = QgsApplication.processingRegistry().createAlgorithmById(alg_id)
+    if alg is None:
+        return None
+    flag_enum = getattr(QgsProcessingAlgorithm, "Flag", QgsProcessingAlgorithm)
+    no_threading = getattr(flag_enum, "FlagNoThreading", None)
+    try:
+        if no_threading is not None and alg.flags() & no_threading:
+            return None
+    except TypeError:
+        return None
+    return alg
+
+
+def _run_as_task(alg: Any, params: dict[str, Any], ctx: Any, fb: Any) -> dict[str, Any]:
+    """Runs `alg` in a QGIS task while QGIS keeps handling events, so the window stays usable and Stop works.
+
+    Behaves like `processing.run`: the parameters are checked first, a failure raises QgsProcessingException
+    with the messages of the algorithm, and output layers come back as layers owned by the caller."""
+    from qgis.core import (QgsApplication, QgsMapLayer, QgsProcessingAlgRunnerTask, QgsProcessingException,
+                           QgsProcessingOutputMapLayer, QgsProcessingOutputMultipleLayers,
+                           QgsProcessingOutputRasterLayer, QgsProcessingOutputVectorLayer)
+    from qgis.PyQt.QtCore import QEventLoop, QTimer
+
+    ok, msg = alg.checkParameterValues(params, ctx)
+    if not ok:
+        raise QgsProcessingException(f"Unable to execute algorithm\n{msg}")
+    errors: list[str] = []
+    if hasattr(fb, "reportError"):
+        original_report = fb.reportError
+
+        def report(error: str, fatal: bool = False) -> None:
+            errors.append(str(error))
+            original_report(error, fatal)
+
+        fb.reportError = report
+    box: dict[str, Any] = {}
+    loop = QEventLoop()
+
+    def executed(successful: bool, results: dict[str, Any]) -> None:
+        box["ok"], box["results"] = bool(successful), dict(results or {})
+        loop.quit()
+
+    def watch() -> None:
+        if is_run_cancelled() and not fb.isCanceled():
+            fb.cancel()
+
+    task = QgsProcessingAlgRunnerTask(alg, params, ctx, fb)
+    task.executed.connect(executed)
+    poll = QTimer()
+    poll.setInterval(100)
+    poll.timeout.connect(watch)
+    poll.start()
+    QgsApplication.taskManager().addTask(task)
+    if "ok" not in box:
+        exec_dialog(loop)
+    poll.stop()
+    if not box.get("ok"):
+        if is_run_cancelled() or fb.isCanceled():
+            raise RuntimeError(f"Processing `{alg.id()}` cancelled by user.")
+        detail = "\n".join(errors[-5:]) or "There were errors executing the algorithm."
+        raise QgsProcessingException(detail)
+    results = box["results"]
+    for out in alg.outputDefinitions():
+        value = results.get(out.name())
+        if value is None:
+            continue
+        if isinstance(out, (QgsProcessingOutputVectorLayer, QgsProcessingOutputRasterLayer, QgsProcessingOutputMapLayer)):
+            if not isinstance(value, QgsMapLayer) and (layer := ctx.takeResultLayer(value)) is not None:
+                results[out.name()] = layer
+        elif isinstance(out, QgsProcessingOutputMultipleLayers) and isinstance(value, list):
+            results[out.name()] = [(ctx.takeResultLayer(v) or v) if not isinstance(v, QgsMapLayer) else v for v in value]
+    return results
 
 
 def is_main_qt_thread() -> bool:
@@ -992,7 +1082,7 @@ def capture_qgis_net_config() -> dict[str, Any]:
     Captures QGIS proxy settings and `QgsAuthManager` trusted CA PEM strings into a pure-Python dict.
     MUST be called on the Main Qt Thread so background SSE threads never touch C++ `QgsSettings`/`QgsApplication`.
     """
-    cfg: dict[str, Any] = {"proxy_url": "", "ca_pems": []}
+    cfg: dict[str, Any] = {"proxy_url": "", "ca_pems": [], "no_proxy_urls": []}
     if not is_main_qt_thread():
         return cfg
 
@@ -1007,6 +1097,10 @@ def capture_qgis_net_config() -> dict[str, Any]:
             if p_host and p_port:
                 cred = f"{urllib.parse.quote(p_user)}:{urllib.parse.quote(p_pass)}@" if p_user else ""
                 cfg["proxy_url"] = f"{_HTTP_PROTO}{cred}{p_host}:{p_port}"
+            excluded = qs.value("proxy/noProxyUrls", []) or []  # Settings > Network: "Exclude URLs (starting with)"
+            if isinstance(excluded, str):
+                excluded = [excluded]
+            cfg["no_proxy_urls"] = [str(u).strip() for u in excluded if str(u).strip()]
     except Exception:
         logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 645)
 
@@ -1066,21 +1160,55 @@ def build_qgis_ssl_context(extra_ca_pems: list[str] | None = None) -> ssl.SSLCon
     return ctx
 
 
+_LOCAL_NAME_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".localhost")
+
+
+def is_local_host(host: str | None) -> bool:
+    """True for this computer and the local network: loopback, private and link-local addresses, `localhost`,
+    names without a dot (`gpu-box`) and local name suffixes such as `.local`."""
+    name = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if not name:
+        return False
+    if name == "localhost" or name.endswith(_LOCAL_NAME_SUFFIXES):
+        return True
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return "." not in name and ":" not in name
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def proxy_for_url(url: str, net_config: dict[str, Any] | None) -> str | None:
+    """The QGIS proxy for `url`, or None: no proxy is set, the address is local, or it is on the QGIS exclude list."""
+    proxy = str((net_config or {}).get("proxy_url") or "").strip()
+    if not proxy or is_local_host(urllib.parse.urlsplit(str(url)).hostname):
+        return None
+    low = str(url).lower()
+    if any(low.startswith(str(prefix).strip().lower()) for prefix in (net_config or {}).get("no_proxy_urls") or [] if str(prefix).strip()):
+        return None
+    return proxy
+
+
 def open_url_with_qgis_net(
     req: urllib.request.Request,
     timeout: float = 120.0,
     net_config: dict[str, Any] | None = None,
 ):
-    """Opens an HTTP/HTTPS `urllib.request.Request` safely from ANY thread using pre-captured `net_config`."""
+    """Opens an HTTP/HTTPS `urllib.request.Request` safely from ANY thread using pre-captured `net_config`.
+
+    Local addresses never go through a proxy, neither the QGIS one nor the one of Windows or the environment:
+    a chat with a model on this computer must not leave it."""
     url_low = req.full_url.lower()
     if not url_low.startswith((_HTTP_PROTO, _HTTPS_PROTO)):
         raise ValueError(f"Blocked non-HTTP(S) URL scheme in request: {url_low[:24]}")
     handlers: list[Any] = []
     cfg = net_config if net_config is not None else (capture_qgis_net_config() if is_main_qt_thread() else {})
 
-    proxy_url = str(cfg.get("proxy_url") or "").strip()
+    proxy_url = proxy_for_url(req.full_url, cfg)
     if proxy_url:
         handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    elif is_local_host(urllib.parse.urlsplit(req.full_url).hostname) or str(cfg.get("proxy_url") or "").strip():
+        handlers.append(urllib.request.ProxyHandler({}))  # direct: local, or excluded from the QGIS proxy
 
     if url_low.startswith(_HTTPS_PROTO):
         handlers.append(urllib.request.HTTPSHandler(context=build_qgis_ssl_context(cfg.get("ca_pems"))))

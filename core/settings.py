@@ -16,6 +16,7 @@ import json
 import threading
 from typing import Any
 
+from . import key_store
 from .compat import is_main_qt_thread
 from .profiles import ProviderProfile, default_provider_profiles
 
@@ -112,9 +113,41 @@ class SettingsStore:
         self.save_provider_profiles(defaults)
         return defaults
 
-    def save_provider_profiles(self, profiles: list[ProviderProfile]) -> None:
-        payload = json.dumps([p.to_dict() for p in profiles], ensure_ascii=False)
-        self.set("provider_profiles_json", payload)
+    def save_provider_profiles(self, profiles: list[ProviderProfile]) -> list[str]:
+        """Saves the profiles. Keys go encrypted to QGIS Authentication; the names of profiles whose key could only be
+        kept as plain text in the QGIS settings (no QGIS Authentication) are returned so the user can be told."""
+        rows, plain = [], []
+        for prof in profiles:
+            row = prof.to_dict()
+            key = str(row.get("api_key") or "").strip()
+            if key:
+                if key_store.store_key(prof.id, key):
+                    row["api_key"], row["key_stored"] = "", True
+                else:
+                    row["key_stored"] = False
+                    plain.append(prof.name)
+                    logging.getLogger("q_copilot").warning(
+                        "The API key of '%s' could not be saved in QGIS Authentication, so it is kept unencrypted "
+                        "in the QGIS settings.", prof.name)
+            rows.append(row)
+        self.set("provider_profiles_json", json.dumps(rows, ensure_ascii=False))
+        return plain
+
+    def profile_key(self, prof: ProviderProfile) -> str:
+        """The API key of a profile, read from QGIS Authentication only now that it is needed. A key still kept as
+        plain text from an older version is moved to the encrypted store on this first use."""
+        if str(prof.api_key or "").strip():
+            saved = next((p for p in self.provider_profiles if p.id == prof.id), None)
+            if saved is not None and str(saved.api_key or "").strip():
+                self.upsert_profile(saved)
+            return str(prof.api_key).strip()
+        return key_store.read_key(prof.id) if prof.key_stored else ""
+
+    def ready_profile(self) -> ProviderProfile:
+        """A copy of the active profile with its API key filled in, for one request."""
+        prof = ProviderProfile.from_dict(self.active_profile().to_dict())
+        prof.api_key = self.profile_key(prof)
+        return prof
 
     @property
     def active_profile_id(self) -> str:
@@ -162,6 +195,7 @@ class SettingsStore:
         if len(kept) == len(profiles):
             return False
         self.save_provider_profiles(kept)
+        key_store.forget_key(prof_id)
         if self.active_profile_id == prof_id:
             self.active_profile_id = kept[0].id
         return True
@@ -185,6 +219,15 @@ class SettingsStore:
     def effort_level(self, level: str) -> None:
         lv = str(level or "medium").strip().lower()
         self.set("effort_level", lv if lv in ("low", "medium", "high", "max") else "medium")
+
+    @property
+    def panel_open(self) -> bool:
+        """Whether the panel opens when QGIS starts: yes the first time, afterwards as the user last left it."""
+        return str(self.get("panel_open", "") or "").strip().lower() not in ("0", "false", "no")
+
+    @panel_open.setter
+    def panel_open(self, value: bool) -> None:
+        self.set("panel_open", "1" if value else "0")
 
     @property
     def custom_instructions(self) -> str:

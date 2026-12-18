@@ -1,254 +1,156 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read-only project checkpointing and in-place restoration for Q-Copilot (`core/checkpoints.py`)."""
+"""Undo for Q-Copilot: puts back only what the AI changed in the project (`core/checkpoints.py`).
+
+The project state is written down before the first change of an AI task and again when the task ends. Undo compares
+three states (before the AI, after the AI, now) and puts something back only when the AI changed it and nobody changed
+it since, so the user's own later work stays. Layers keep their IDs, so joins, relations, map themes and layouts that
+refer to them keep working. Edit buffers are never touched, and files the AI wrote stay as they are."""
 from __future__ import annotations
 
-from contextlib import suppress
-from dataclasses import dataclass
-import importlib
-import json
 import logging
-import math
 import os
 import shutil
-import sys
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+from qgis.core import (
+    QgsCoordinateReferenceSystem,
+    QgsFeature,
+    QgsLayerTree,
+    QgsMapLayer,
+    QgsPrintLayout,
+    QgsProject,
+    QgsReadWriteContext,
+    QgsVectorFileWriter,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtXml import QDomDocument
+
+from .compat import release_qgis_handle, stop_and_wait_canvas_rendering
 
 _LOG = logging.getLogger("q_copilot")
-_UNSET: Any = object()
-QgsCoordinateReferenceSystem = QgsCoordinateTransform = QgsCoordinateTransformContext = _UNSET
-QgsFeature = QgsField = QgsGeometry = QgsPrintLayout = QgsProject = QgsRasterLayer = _UNSET
-QgsReadWriteContext = QgsRectangle = QgsVectorFileWriter = QgsVectorLayer = QgsWkbTypes = QDomDocument = _UNSET
 
-try:
-    from . import compat as _compat
-except ImportError:
-    import core.compat as _compat  # type: ignore[no-redef]
-
-clean_attr_value, qgs_field = _compat.clean_attr_value, _compat.qgs_field
-is_raster_layer, is_vector_layer = _compat.is_raster_layer, _compat.is_vector_layer
-release_qgis_handle, stop_and_wait_canvas_rendering = _compat.release_qgis_handle, _compat.stop_and_wait_canvas_rendering
-detach_locked_canvas_layers = getattr(_compat, "detach_locked_canvas_layers", None)
-make_coord_transform = getattr(_compat, "make_coord_transform", None)
+UNDO_NOTE = ("Unsaved edits in layers (Toggle Editing) are not touched: undo those with Ctrl+Z in QGIS. "
+             "Files the AI saved, exported or deleted stay as they are.")
+_ASPECT_WORDS = {"name": "name", "style": "style", "subset": "filter", "visible": "visibility", "crs": "CRS"}
 
 
-def _has(o: Any, n: str) -> bool:
-    return callable(getattr(o, n, None))
+def _style_categories() -> Any:
+    enum = getattr(QgsMapLayer, "StyleCategory", QgsMapLayer)
+    cats = None
+    for name in ("Symbology", "Symbology3D", "Labeling", "Rendering", "Diagrams"):
+        value = getattr(enum, name, None)
+        if value is not None:
+            cats = value if cats is None else cats | value
+    return cats
 
 
-def _call(o: Any, n: str, *a: Any, default: Any = None) -> Any:
-    if callable(fn := getattr(o, n, None)):
-        with suppress(Exception):
-            return fn(*a)
-    return default
+_STYLE_CATEGORIES = _style_categories()
 
 
-def _s(o: Any, n: str) -> str:
-    return str(_call(o, n) or "")
+def _style_xml(layer: Any) -> str:
+    doc = QDomDocument("qgis")
+    layer.exportNamedStyle(doc, QgsReadWriteContext(), _STYLE_CATEGORIES)
+    return doc.toString()
 
 
-def _mod(name: str) -> Any:
-    if (m := sys.modules.get(name)) is not None:
-        return m
-    with suppress(Exception):
-        return importlib.import_module(name)
-    return None
+def _layer_xml(proj: Any, layer: Any) -> str:
+    ctx = QgsReadWriteContext()
+    ctx.setPathResolver(proj.pathResolver())
+    doc = QDomDocument("qgis")
+    elem = doc.createElement("maplayer")
+    layer.writeLayerXml(elem, doc, ctx)
+    doc.appendChild(elem)
+    return doc.toString()
 
 
-def _qsym(name: str) -> Any:
-    return v if (v := globals().get(name, _UNSET)) is not _UNSET else getattr(_mod("qgis.core"), name, None)
+def _layout_xml(layout: Any) -> str:
+    doc = QDomDocument()
+    doc.appendChild(layout.writeXml(doc, QgsReadWriteContext()))
+    return doc.toString()
 
 
-def _qdom() -> Any:
-    if QDomDocument is not _UNSET:
-        return QDomDocument
-    for m in ("qgis.PyQt.QtXml", "PyQt6.QtXml", "PyQt5.QtXml"):
-        if (d := getattr(_mod(m), "QDomDocument", None)) is not None:
-            return d
-    return None
+def _crs_text(crs: Any) -> str:
+    return crs.toWkt() if crs is not None and crs.isValid() else ""
 
 
-def _vcrs(c: Any) -> bool:
-    return c is not None and (not _has(c, "isValid") or bool(_call(c, "isValid")))
+def _tree_place(proj: Any, layer_id: str) -> tuple[list[str], int, bool]:
+    """Group path, position in the group and the check box of a layer in the Layers panel."""
+    node = proj.layerTreeRoot().findLayer(layer_id)
+    if node is None or node.parent() is None:
+        return [], -1, True
+    parent = node.parent()
+    index = next((i for i, ch in enumerate(parent.children())
+                  if QgsLayerTree.isLayer(ch) and ch.layerId() == layer_id), -1)
+    path: list[str] = []
+    while parent is not None and parent.parent() is not None:
+        path.insert(0, parent.name())
+        parent = parent.parent()
+    return path, index, bool(node.itemVisibilityChecked())
 
 
-def _cinfo(c: Any) -> tuple[str, str]:
-    return (_s(c, "authid"), _s(c, "toWkt")) if _vcrs(c) else ("", "")
+def _save_memory_features(layer: Any, folder: Path, idx: int) -> str:
+    """Copies the features of a memory layer to a GeoPackage, because a project never stores them."""
+    path = folder / f"memory_{idx:04d}.gpkg"
+    opts = QgsVectorFileWriter.SaveVectorOptions()
+    opts.driverName, opts.fileEncoding = "GPKG", "UTF-8"
+    res = QgsVectorFileWriter.writeAsVectorFormatV3(layer, str(path), QgsProject.instance().transformContext(), opts)
+    code = res[0] if isinstance(res, (tuple, list)) else res
+    no_error = getattr(getattr(QgsVectorFileWriter, "WriterError", QgsVectorFileWriter), "NoError")
+    return str(path) if code == no_error and path.is_file() else ""
 
 
-def _bcrs(auth: str, wkt: str) -> Any:
-    if (cls := _qsym("QgsCoordinateReferenceSystem")) is None or not (auth or wkt):
-        return None
-    fns = [
-        *([lambda: cls(auth)] if auth and not auth.upper().startswith("USER:") else []),
-        *([lambda: cls.fromWkt(wkt)] if wkt and _has(cls, "fromWkt") else []),
-        *([lambda a=a: cls(a) for a in (auth, wkt) if a]),
-    ]
-    for fn in fns:
-        with suppress(Exception):
-            if _vcrs(c := fn()):
-                return c
-    return None
+def _load_memory_features(layer: Any, path: str) -> None:
+    src = QgsVectorLayer(path, "undo copy", "ogr")
+    try:
+        if not src.isValid():
+            return
+        names = [n for n in layer.fields().names() if src.fields().indexOf(n) >= 0]
+        feats = []
+        for sf in src.getFeatures():
+            ft = QgsFeature(layer.fields())
+            if sf.hasGeometry():
+                ft.setGeometry(sf.geometry())
+            for n in names:
+                ft.setAttribute(n, sf[n])
+            feats.append(ft)
+        layer.dataProvider().addFeatures(feats)
+        layer.updateExtents()
+    finally:
+        del src
+        release_qgis_handle()
 
 
-def _wjson(p: Path, data: Any) -> None:
-    t = p.with_suffix(p.suffix + ".tmp")
-    t.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
-    os.replace(t, p)
+def _layer_state(proj: Any, layer: Any, *, folder: Path | None, idx: int) -> dict[str, Any]:
+    path, index, visible = _tree_place(proj, layer.id())
+    subset = getattr(layer, "subsetString", None)
+    state: dict[str, Any] = {
+        "name": layer.name(),
+        "style": _style_xml(layer),
+        "subset": str(subset() or "") if callable(subset) else "",
+        "visible": visible,
+        "crs": _crs_text(layer.crs()),
+        "group": path,
+        "index": index,
+    }
+    if folder is not None:  # the state before the AI: enough to bring the layer back if the AI removes it
+        state["xml"] = _layer_xml(proj, layer)
+        if layer.providerType() == "memory" and isinstance(layer, QgsVectorLayer):
+            state["features"] = _save_memory_features(layer, folder, idx)
+    return state
 
 
-def _snode(n: Any) -> dict[str, Any] | None:
-    if n is None:
-        return None
-    vis = bool(_call(n, "itemVisibilityChecked" if _has(n, "itemVisibilityChecked") else "isVisible", default=True))
-    if _has(n, "layerId") or (_has(n, "layer") and not hasattr(n, "addGroup")):
-        lid = _s(n, "layerId") or _s(_call(n, "layer"), "id")
-        return {"kind": "layer", "layer_id": lid, "visible": vis, "expanded": bool(_call(n, "isExpanded", default=False))} if lid else None
-    if _has(n, "children"):
-        return {
-            "kind": "group",
-            "name": _s(n, "name"),
-            "visible": vis,
-            "expanded": bool(_call(n, "isExpanded", default=True)),
-            "children": [it for c in (_call(n, "children") or ()) if (it := _snode(c)) is not None],
-        }
-    return None
-
-
-def _fkind(tn: str, num: bool) -> str:
-    low = (tn or "").strip().lower()
-    if any(k in low for k in ("int", "long")):
-        return "int"
-    if "bool" in low:
-        return "bool"
-    return "double" if (num or any(k in low for k in ("double", "real", "float", "num", "dec"))) else "string"
-
-
-def _mk_field(m: dict[str, Any]) -> Any:
-    nm, tn, num = str(m.get("name") or "field"), str(m.get("type_name") or ""), bool(m.get("is_numeric"))
-    ln, pr, kd, fl = int(m.get("length") or 0), int(m.get("precision") or 0), _fkind(tn, num), None
-    for a in ((nm, kd, ln, pr), (nm, kd), (nm, tn), (nm, num)):
-        with suppress(Exception):
-            fl = qgs_field(*a)
-            break
-    if fl is None and (fc := _qsym("QgsField")) is not None:
-        with suppress(Exception):
-            fl = fc(nm)
-    if ln > 0:
-        _call(fl, "setLength", ln)
-    if pr > 0:
-        _call(fl, "setPrecision", pr)
-    return fl
-
-
-def _fill_mem(lyr: Any, qflds: list[Any], rows: list[Any]) -> bool:
-    if (dp := _call(lyr, "dataProvider")) is None:
-        return False
-    if qflds:
-        _call(dp, "addAttributes", qflds)
-    _call(lyr, "updateFields")
-    if (fc := _qsym("QgsFeature")) is None or not rows:
-        return True
-    mf, feats = _call(lyr, "fields"), []
-    for gm, attrs in rows:
-        try:
-            ft = fc(mf) if mf is not None else fc()
-        except TypeError:
-            ft = fc()
-        if gm is not None:
-            _call(ft, "setGeometry", gm)
-        _call(ft, "setAttributes", attrs)
-        feats.append(ft)
-    _call(dp, "addFeatures", feats)
-    return True
-
-
-def _mk_layer(d: dict[str, Any], sdir: Path) -> Any:
-    nm, pv, sr = str(d.get("name") or d.get("id") or "Layer"), str(d.get("provider") or ""), str(d.get("source") or "")
-    im, ir, lyr = bool(d.get("is_memory")), bool(d.get("is_raster")), None
-    ca, cw = str(d.get("crs_authid") or ""), str(d.get("crs_wkt") or "")
-    if im:
-        if (vc := _qsym("QgsVectorLayer")) is None:
-            return None
-        wkb = str(d.get("wkb_type_str") or "Polygon")
-        with suppress(Exception):
-            lyr = vc(f"{wkb}?crs={ca}" if ca else wkb, nm, "memory")
-        if lyr is None or (_has(lyr, "isValid") and not _call(lyr, "isValid")):
-            return None
-        if (co := _bcrs(ca, cw)) is not None:
-            _call(lyr, "setCrs", co)
-        done, tbl, gp = False, str(d.get("gpkg_table") or ""), sdir / "memory_layers.gpkg"
-        if tbl and gp.is_file():
-            src = None
-            try:
-                src = vc(f"{gp}|layername={tbl}", tbl, "ogr")
-                if src is not None and (not _has(src, "isValid") or _call(src, "isValid")):
-                    oset = set(on) if (on := d.get("original_field_names")) is not None else None
-                    keep = [
-                        (i, fl)
-                        for i, fl in enumerate(_call(src, "fields") or ())
-                        if not (_s(fl, "name") == "fid" and oset is not None and "fid" not in oset)
-                    ]
-                    rows = [
-                        (_call(sf, "geometry") if _call(sf, "hasGeometry") else None, [sa[i] for i, _ in keep if i < len(sa)])
-                        for sf in src.getFeatures()
-                        if (sa := list(_call(sf, "attributes") or ())) is not None
-                    ]
-                    done = _fill_mem(lyr, [fl for _, fl in keep], rows)
-            except Exception:
-                done = False
-            finally:
-                if src is not None:
-                    del src
-                    release_qgis_handle()
-        if not done and (jr := str(d.get("memory_json_relpath") or "")) and (ja := sdir / jr).is_file():
-            with suppress(Exception):
-                data, gc = json.loads(ja.read_text("utf-8")), _qsym("QgsGeometry")
-                qf = [q for fm in (data.get("fields") or ()) if (q := _mk_field(fm)) is not None]
-                rows = [
-                    (_call(gc, "fromWkt", w) if ((w := str(it.get("wkt") or "")) and gc is not None) else None, list(it.get("attrs") or ()))
-                    for it in (data.get("features") or ())
-                ]
-                _fill_mem(lyr, qf, rows)
-        _call(lyr, "updateExtents")
-    else:
-        if (cls := _qsym("QgsRasterLayer" if ir else "QgsVectorLayer")) is None:
-            return None
-        try:
-            lyr = cls(sr, nm, pv or ("gdal" if ir else "ogr"))
-        except TypeError:
-            lyr = cls(sr, nm)
-        if lyr is None or (_has(lyr, "isValid") and not _call(lyr, "isValid")):
-            return None
-        if ca or cw:
-            ci = _cinfo(_call(lyr, "crs"))
-            if (ca and ca != ci[0]) or (not ca and cw != ci[1]):
-                if (co := _bcrs(ca, cw)) is not None:
-                    _call(lyr, "setCrs", co)
-    if sub := str(d.get("subset_string") or ""):
-        _call(lyr, "setSubsetString", sub)
-    if (qr := str(d.get("qml_relpath") or "")) and (dc := _qdom()) is not None and _has(lyr, "importNamedStyle") and (qa := sdir / qr).is_file():
-        with suppress(Exception):
-            doc = dc("qgis")
-            doc.setContent(qa.read_text("utf-8"))
-            lyr.importNamedStyle(doc)
-            _call(lyr, "triggerRepaint")
-    return lyr
-
-
-def _mk_tree(parent: Any, nodes: list[dict[str, Any]], rebuilt: dict[str, Any]) -> None:
-    for sp in nodes:
-        vis, exp, nd = bool(sp.get("visible", True)), bool(sp.get("expanded", True)), None
-        if sp.get("kind") == "group" and _has(parent, "addGroup") and (nd := parent.addGroup(str(sp.get("name") or ""))) is not None:
-            _mk_tree(nd, list(sp.get("children") or []), rebuilt)
-        elif sp.get("kind") == "layer" and (lyr := rebuilt.get(str(sp.get("layer_id") or ""))) is not None:
-            nd = parent.addLayer(lyr)
-        if nd is not None:
-            _call(nd, "setItemVisibilityChecked" if _has(nd, "setItemVisibilityChecked") else "setVisible", vis)
-            _call(nd, "setExpanded", exp)
+def _project_state(proj: Any, folder: Path | None = None) -> dict[str, Any]:
+    layers = {str(lid): _layer_state(proj, lyr, folder=folder, idx=i)
+              for i, (lid, lyr) in enumerate(proj.mapLayers().items()) if lyr is not None}
+    layouts = {lay.name(): _layout_xml(lay) for lay in proj.layoutManager().printLayouts()}
+    crs = proj.crs()
+    return {"layers": layers, "layouts": layouts, "crs": _crs_text(crs),
+            "crs_label": (crs.authid() or crs.description()) if crs.isValid() else "none"}
 
 
 @dataclass
@@ -256,11 +158,98 @@ class CheckpointRecord:
     id: str
     label: str
     created_at: float
-    qgz_snapshot_path: str
-    original_project_path: str
-    layer_ids_before: list[str]
-    was_dirty: bool = False
-    manifest_path: str = ""
+    folder: str
+    before: dict[str, Any]
+    after: dict[str, Any] | None = None
+
+
+@dataclass
+class UndoStep:
+    text: str
+    apply: Callable[[], None]
+
+
+@dataclass
+class UndoPlan:
+    checkpoint_id: str
+    label: str
+    steps: list[UndoStep] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+    note: str = UNDO_NOTE
+
+    @property
+    def changes(self) -> list[str]:
+        return [s.text for s in self.steps]
+
+
+def _remove_layer(proj: Any, layer_id: str) -> None:
+    proj.removeMapLayer(layer_id)
+
+
+def _place_in_tree(proj: Any, layer_id: str, path: list[str], index: int, visible: bool) -> None:
+    root = proj.layerTreeRoot()
+    node = root.findLayer(layer_id)
+    if node is None:
+        return
+    group = root
+    for name in path:
+        nxt = next((c for c in group.children() if QgsLayerTree.isGroup(c) and c.name() == name), None)
+        if nxt is None:
+            break
+        group = nxt
+    clone = node.clone()
+    clone.setItemVisibilityChecked(visible)
+    group.insertChildNode(max(0, min(index if index >= 0 else 0, len(group.children()))), clone)
+    node.parent().removeChildNode(node)  # the clone keeps the layer in the project
+
+
+def _bring_back_layer(proj: Any, layer_id: str, state: dict[str, Any]) -> None:
+    doc = QDomDocument()
+    doc.setContent(str(state.get("xml") or ""))
+    if not proj.readLayer(doc.documentElement()) or proj.mapLayer(layer_id) is None:
+        raise RuntimeError("QGIS could not read the layer back")
+    if state.get("features"):
+        _load_memory_features(proj.mapLayer(layer_id), str(state["features"]))
+    _place_in_tree(proj, layer_id, list(state.get("group") or []), int(state.get("index", -1)), bool(state.get("visible", True)))
+
+
+def _put_back_aspect(proj: Any, layer_id: str, aspect: str, value: Any) -> None:
+    layer = proj.mapLayer(layer_id)
+    if layer is None:
+        return
+    if aspect == "name":
+        layer.setName(str(value))
+    elif aspect == "style":
+        doc = QDomDocument("qgis")
+        doc.setContent(str(value))
+        layer.importNamedStyle(doc, _STYLE_CATEGORIES)
+        layer.triggerRepaint()
+    elif aspect == "subset":
+        layer.setSubsetString(str(value))
+    elif aspect == "visible":
+        node = proj.layerTreeRoot().findLayer(layer_id)
+        if node is not None:
+            node.setItemVisibilityChecked(bool(value))
+    elif aspect == "crs":
+        layer.setCrs(QgsCoordinateReferenceSystem.fromWkt(str(value)))
+        layer.triggerRepaint()
+
+
+def _remove_layout(proj: Any, name: str) -> None:
+    lay = proj.layoutManager().layoutByName(name)
+    if lay is not None:
+        proj.layoutManager().removeLayout(lay)
+
+
+def _put_back_layout(proj: Any, name: str, xml: str) -> None:
+    _remove_layout(proj, name)
+    doc = QDomDocument()
+    doc.setContent(xml)
+    lay = QgsPrintLayout(proj)
+    if not lay.readXml(doc.documentElement(), doc, QgsReadWriteContext()):
+        raise RuntimeError("QGIS could not read the layout back")
+    lay.setName(name)
+    proj.layoutManager().addLayout(lay)
 
 
 class CheckpointManager:
@@ -274,282 +263,138 @@ class CheckpointManager:
     def list_checkpoints(self) -> list[CheckpointRecord]:
         return list(reversed(self._items))
 
+    def clear(self) -> None:
+        """Forgets every checkpoint (another project was opened)."""
+        while self._items:
+            self._drop(self._items[-1].id)
+
     def cleanup(self) -> None:
         self._items.clear()
         if self._root:
             shutil.rmtree(self._root, ignore_errors=True)
 
+    def _drop(self, checkpoint_id: str) -> None:
+        for rec in [r for r in self._items if r.id == checkpoint_id]:
+            self._items.remove(rec)
+            folder = os.path.abspath(rec.folder)
+            if folder.startswith(os.path.abspath(self._root) + os.sep):
+                shutil.rmtree(folder, ignore_errors=True)
+
     def capture(self, label: str = "Before AI action") -> CheckpointRecord | None:
+        """Writes down the project before the first change of an AI task."""
+        stop_and_wait_canvas_rendering()
+        cid = f"ckpt-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
+        folder = Path(self._root) / cid
+        folder.mkdir(parents=True, exist_ok=True)
         try:
-            if (proj := _call(_qsym("QgsProject"), "instance")) is None:
-                return None
-            stop_and_wait_canvas_rendering()
-            now = time.time()
-            cid = f"ckpt-{int(now * 1000)}-{uuid.uuid4().hex[:8]}"
-            sdir = Path(self._root) / cid
-            sdir.mkdir(parents=True, exist_ok=True)
-
-            orig_file, was_dirty = _s(proj, "fileName"), bool(_call(proj, "isDirty"))
-            ca, cw = _cinfo(_call(proj, "crs"))
-            cext, ccrs, ccrs_wkt = None, "", ""
-            if (mc := _call(getattr(_mod("qgis.utils"), "iface", None), "mapCanvas")) is not None:
-                if (ext := _call(mc, "extent")) is not None and not _call(ext, "isEmpty"):
-                    with suppress(Exception):
-                        cs = [float(ext.xMinimum()), float(ext.yMinimum()), float(ext.xMaximum()), float(ext.yMaximum())]
-                        cext = cs if all(math.isfinite(c) for c in cs) else None
-                ccrs, ccrs_wkt = _cinfo(_call(_call(mc, "mapSettings"), "destinationCrs"))
-
-            raw = dict(_call(proj, "mapLayers") or {})
-            root = _call(proj, "layerTreeRoot")
-            had_tree = root is not None and _has(root, "children")
-            tnodes = [nd for ch in (_call(root, "children") or ()) if (nd := _snode(ch)) is not None] if had_tree else [
-                {"kind": "layer", "layer_id": str(k), "visible": True, "expanded": False} for k in raw
-            ]
-
-            dcls, lman = _qdom(), {}
-            for idx, (lid, lyr) in enumerate(raw.items()):
-                if lyr is None:
-                    continue
-                ls, prov = str(lid), _s(lyr, "providerType")
-                rf, vf, im = bool(is_raster_layer(lyr)), bool(is_vector_layer(lyr)), (prov.lower() == "memory")
-                la, lw = _cinfo(_call(lyr, "crs"))
-                qrel = ""
-                if dcls is not None and _has(lyr, "exportNamedStyle"):
-                    with suppress(Exception):
-                        doc = dcls("qgis")
-                        lyr.exportNamedStyle(doc)
-                        if "<qgis" in (xs := str(_call(doc, "toString", 2) or "")):
-                            qp = sdir / (qrel := f"styles/style_{idx:04d}.qml")
-                            qp.parent.mkdir(exist_ok=True)
-                            qp.write_text(xs, "utf-8")
-                desc: dict[str, Any] = {
-                    "id": ls,
-                    "name": _s(lyr, "name") or ls,
-                    "provider": prov,
-                    "source": _s(lyr, "source"),
-                    "is_raster": rf,
-                    "is_vector": vf,
-                    "is_memory": im,
-                    "crs_authid": la,
-                    "crs_wkt": lw,
-                    "subset_string": _s(lyr, "subsetString") if vf else "",
-                    "qml_relpath": qrel,
-                }
-                if im and vf:
-                    wkb = _s(lyr, "wkbTypeName").strip() or "Polygon"
-                    if (wc := _qsym("QgsWkbTypes")) is not None:
-                        if _has(lyr, "wkbType") and (d := str(_call(wc, "displayString", _call(lyr, "wkbType")) or "").strip()) and d.lower() != "unknown":
-                            wkb = d
-                        elif _has(lyr, "geometryType") and (gd := str(_call(wc, "geometryDisplayString", _call(lyr, "geometryType")) or "").strip()) and gd.lower() != "unknown geometry":
-                            wkb = "LineString" if gd == "Line" else gd
-                    desc["wkb_type_str"] = wkb
-                    fmeta = [
-                        {
-                            "name": fn,
-                            "type_name": (tn := _s(fl, "typeName")),
-                            "is_numeric": bool(_call(fl, "isNumeric")) if _has(fl, "isNumeric") else (_fkind(tn, False) in {"int", "double"}),
-                            "length": int(_call(fl, "length") or 0),
-                            "precision": int(_call(fl, "precision") or 0),
-                        }
-                        for fl in (_call(lyr, "fields") or ())
-                        if (fn := _s(fl, "name"))
-                    ]
-                    desc["original_field_names"] = [f["name"] for f in fmeta]
-                    gpkg_ok, tbl = False, f"mem_{idx}"
-                    if (wcls := _qsym("QgsVectorFileWriter")) is not None and hasattr(wcls, "writeAsVectorFormatV3"):
-                        with suppress(Exception):
-                            gp, opts = sdir / "memory_layers.gpkg", wcls.SaveVectorOptions()
-                            opts.driverName, opts.layerName, opts.fileEncoding = "GPKG", tbl, "UTF-8"
-                            sc = getattr(wcls, "ActionOnExistingFile", wcls)
-                            if (act := getattr(sc, "CreateOrOverwriteLayer" if gp.exists() else "CreateOrOverwriteFile", None)) is not None:
-                                opts.actionOnExistingFile = act
-                            tc = _call(proj, "transformContext") or (_qsym("QgsCoordinateTransformContext") or (lambda: None))()
-                            res = wcls.writeAsVectorFormatV3(lyr, str(gp), tc, opts)
-                            cd = res[0] if isinstance(res, (tuple, list)) else res
-                            gpkg_ok = bool((cd == getattr(getattr(wcls, "WriterError", wcls), "NoError", 0) or int(cd) == 0) and gp.is_file())
-                    if gpkg_ok:
-                        desc["gpkg_table"] = tbl
-                    elif _has(lyr, "getFeatures"):
-                        with suppress(Exception):
-                            feats = []
-                            for i, ft in enumerate(lyr.getFeatures()):
-                                if i >= 25_000:
-                                    break
-                                gm = _call(ft, "geometry") if _call(ft, "hasGeometry", default=True) else None
-                                wkt = _s(gm, "asWkt") if (gm is not None and not _call(gm, "isEmpty")) else ""
-                                feats.append({"wkt": wkt, "attrs": [clean_attr_value(v) for v in (_call(ft, "attributes") or ())]})
-                            _wjson(sdir / (jr := f"memory_{idx}.json"), {"fields": fmeta, "features": feats})
-                            desc["memory_json_relpath"] = jr
-                lman[ls] = desc
-
-            layouts, lm = [], _call(proj, "layoutManager")
-            has_lm = lm is not None and _has(lm, "printLayouts")
-            if has_lm:
-                rwc = _qsym("QgsReadWriteContext")
-                for li, lay in enumerate(_call(lm, "printLayouts") or ()):
-                    with suppress(Exception):
-                        qp = sdir / (qr := f"layouts/layout_{li:04d}.qpt")
-                        qp.parent.mkdir(exist_ok=True)
-                        ctx = rwc() if rwc is not None else None
-                        ok = lay.saveAsTemplate(str(qp), ctx) if ctx is not None else lay.saveAsTemplate(str(qp))
-                        if ok is not False and qp.is_file():
-                            layouts.append({"name": _s(lay, "name") or f"Layout {li + 1}", "qpt_relpath": qr})
-
-            mp, lbl = sdir / "manifest.json", str(label or "Before AI action")[:80]
-            _wjson(
-                mp,
-                {
-                    "version": 2,
-                    "id": cid,
-                    "label": lbl,
-                    "created_at": now,
-                    "original_project_path": orig_file,
-                    "was_dirty": was_dirty,
-                    "crs_authid": ca,
-                    "crs_wkt": cw,
-                    "ellipsoid": _s(proj, "ellipsoid"),
-                    "title": _s(proj, "title"),
-                    "preset_home_path": _s(proj, "presetHomePath"),
-                    "canvas_extent": cext,
-                    "canvas_crs": ccrs,
-                    "canvas_crs_wkt": ccrs_wkt,
-                    "had_layer_tree": had_tree,
-                    "tree_nodes": tnodes,
-                    "layers": lman,
-                    "has_layout_manager": has_lm,
-                    "layouts": layouts,
-                },
-            )
-            rec = CheckpointRecord(cid, lbl, now, str(mp), orig_file, [str(k) for k in raw], was_dirty, str(mp))
-            self._items.append(rec)
-            rabs = os.path.abspath(self._root)
-            while len(self._items) > self.MAX_CHECKPOINTS:
-                old = self._items.pop(0)
-                if (od := os.path.dirname(os.path.abspath(old.manifest_path or old.qgz_snapshot_path))).startswith(rabs + os.sep):
-                    shutil.rmtree(od, ignore_errors=True)
-            return rec
-        except Exception as exc:
-            _LOG.debug("Checkpoint capture skipped: %s", exc)
+            before = _project_state(QgsProject.instance(), folder)
+        except (RuntimeError, OSError) as exc:
+            _LOG.warning("Q-Copilot could not prepare Undo for this task: %s", exc)
+            shutil.rmtree(folder, ignore_errors=True)
             return None
+        rec = CheckpointRecord(cid, str(label or "Before AI action")[:80], time.time(), str(folder), before)
+        self._items.append(rec)
+        while len(self._items) > self.MAX_CHECKPOINTS:
+            self._drop(self._items[0].id)
+        return rec
 
-    def restore(self, checkpoint_id: str = "") -> tuple[bool, str]:
+    def mark_end_of_run(self) -> None:
+        """Writes down the project as the AI left it, so Undo can tell the AI's changes from later ones."""
+        if self._items and self._items[-1].after is None:
+            self._items[-1].after = _project_state(QgsProject.instance())
+
+    def plan_undo(self) -> UndoPlan | None:
+        """What Undo would put back for the last AI task, and what it leaves because it changed again later."""
         if not self._items:
-            return False, "No checkpoints captured in this session yet."
-        target = next((it for it in reversed(self._items) if it.id == checkpoint_id), None) if checkpoint_id else self._items[-1]
-        if target is None:
-            return False, f"Checkpoint not found: {checkpoint_id}"
-        mpath = target.manifest_path or target.qgz_snapshot_path
-        if not mpath or not os.path.isfile(mpath):
-            return False, "Checkpoint snapshot file is no longer available."
-        try:
-            man = json.loads(Path(mpath).read_text("utf-8"))
-        except Exception as exc:
-            return False, f"Failed to read checkpoint manifest: {exc}"
-        try:
-            if (proj := _call(_qsym("QgsProject"), "instance")) is None:
-                return False, "Active QgsProject instance is unavailable."
-
-            sdir = Path(mpath).resolve().parent
-            stop_and_wait_canvas_rendering()
-            existing = dict(_call(proj, "mapLayers") or {})
-            live_paths: list[str] = []
-            for lyr in list(existing.values()):
-                if _call(lyr, "isEditable"):
-                    _call(lyr, "rollBack")
-                if src_base := _s(lyr, "source").split("|", 1)[0].strip():
-                    live_paths.append(src_base)
-            if callable(detach_locked_canvas_layers) and live_paths:
-                with suppress(Exception):
-                    detach_locked_canvas_layers(live_paths)
-
-            if _has(proj, "removeAllMapLayers"):
-                proj.removeAllMapLayers()
-            elif _has(proj, "removeMapLayer"):
-                for lid in list(existing):
-                    proj.removeMapLayer(lid)
-            if (root := _call(proj, "layerTreeRoot")) is not None:
-                if _has(root, "removeAllChildren"):
-                    root.removeAllChildren()
-                elif _has(root, "children") and _has(root, "removeChildNode"):
-                    for ch in list(root.children() or ()):
-                        root.removeChildNode(ch)
-            release_qgis_handle()
-
-            if (rcrs := _bcrs(str(man.get("crs_authid") or ""), str(man.get("crs_wkt") or ""))) is not None:
-                _call(proj, "setCrs", rcrs)
-            for k, fn in (("ellipsoid", "setEllipsoid"), ("title", "setTitle"), ("preset_home_path", "setPresetHomePath")):
-                if k in man:
-                    _call(proj, fn, str(man.get(k) or ""))
-            if _s(proj, "fileName") != (exp_f := str(target.original_project_path or "")) and _has(proj, "setFileName"):
-                proj.setFileName(exp_f)
-
-            rebuilt = {str(k): lyr for k, d in (man.get("layers") or {}).items() if (lyr := _mk_layer(d, sdir)) is not None}
-            tnodes = list(man.get("tree_nodes") or [])
-            if root is not None and _has(root, "addLayer"):
-                no_tree = True
-                for lyr in rebuilt.values():
-                    try:
-                        proj.addMapLayer(lyr, False)
-                    except TypeError:
-                        no_tree = False
-                        proj.addMapLayer(lyr)
-                if no_tree:
-                    _mk_tree(root, tnodes, rebuilt)
+            return None
+        rec = self._items[-1]
+        proj = QgsProject.instance()
+        now = _project_state(proj)
+        after = rec.after or now
+        plan = UndoPlan(rec.id, rec.label)
+        self._plan_layers(proj, plan, rec.before["layers"], after["layers"], now["layers"])
+        self._plan_layouts(proj, plan, rec.before["layouts"], after["layouts"], now["layouts"])
+        if after["crs"] != rec.before["crs"]:
+            if now["crs"] == after["crs"]:
+                crs = rec.before["crs"]
+                plan.steps.append(UndoStep(f"Put back the project CRS ({rec.before['crs_label']})",
+                                           lambda: proj.setCrs(QgsCoordinateReferenceSystem.fromWkt(crs))))
             else:
-                order = [str(n.get("layer_id")) for n in tnodes if n.get("kind") == "layer" and str(n.get("layer_id")) in rebuilt]
-                for k in rebuilt:
-                    if k not in order:
-                        order.append(k)
-                for k in order:
-                    _call(proj, "addMapLayer", rebuilt[k])
+                plan.kept.append("The project CRS stays as you set it after the AI.")
+        return plan
 
-            lays = list(man.get("layouts") or [])
-            if (lays or man.get("has_layout_manager")) and (lm := _call(proj, "layoutManager")) is not None:
-                if _has(lm, "printLayouts") and _has(lm, "removeLayout"):
-                    for ex in list(_call(lm, "printLayouts") or ()):
-                        _call(lm, "removeLayout", ex)
-                else:
-                    _call(lm, "clear")
-                lc, rwc, dc = _qsym("QgsPrintLayout"), _qsym("QgsReadWriteContext"), _qdom()
-                if lays and lc is not None and dc is not None:
-                    for it in lays:
-                        if (qr := str(it.get("qpt_relpath") or "")) and (qa := sdir / qr).is_file():
-                            with suppress(Exception):
-                                doc, lay = dc(), lc(proj)
-                                doc.setContent(qa.read_text("utf-8"))
-                                _call(lay, "initializeDefaults")
-                                ctx = rwc() if rwc is not None else None
-                                lay.loadFromTemplate(doc, ctx) if ctx is not None else lay.loadFromTemplate(doc)
-                                if it.get("name"):
-                                    _call(lay, "setName", str(it["name"]))
-                                lm.addLayout(lay)
+    @staticmethod
+    def _plan_layers(proj: Any, plan: UndoPlan, before: dict, after: dict, now: dict) -> None:
+        returning, changing, removing = [], [], []
+        for lid, state in before.items():
+            name = state["name"]
+            if lid not in after:
+                if lid not in now:
+                    returning.append(UndoStep(f"Bring back the layer '{name}' that the AI removed",
+                                              lambda lid=lid, s=state: _bring_back_layer(proj, lid, s)))
+                continue
+            changed = [a for a in _ASPECT_WORDS if after[lid][a] != state[a]]
+            if changed and lid not in now:
+                plan.kept.append(f"The layer '{name}' was removed after the AI finished, so it stays removed.")
+                continue
+            for aspect in changed:
+                word = _ASPECT_WORDS[aspect]
+                if now[lid][aspect] != after[lid][aspect]:
+                    plan.kept.append(f"The {word} of '{now[lid]['name']}' stays as you set it after the AI.")
+                    continue
+                text = (f"Rename '{now[lid]['name']}' back to '{name}'" if aspect == "name"
+                        else f"{'Show' if state['visible'] else 'Hide'} the layer '{name}' again" if aspect == "visible"
+                        else f"Put back the {word} of '{name}'")
+                changing.append(UndoStep(text, lambda lid=lid, a=aspect, v=state[aspect]: _put_back_aspect(proj, lid, a, v)))
+        for lid, state in after.items():
+            if lid in before or lid not in now:
+                continue
+            name = now[lid]["name"]
+            layer = proj.mapLayer(lid)
+            if layer is not None and layer.isEditable() and layer.isModified():
+                plan.kept.append(f"The layer '{name}' that the AI added stays: it has unsaved edits.")
+            elif any(now[lid][a] != state[a] for a in ("name", "style", "subset", "crs")):
+                plan.kept.append(f"The layer '{name}' that the AI added stays: it was changed after the AI finished.")
+            else:
+                removing.append(UndoStep(f"Remove the layer '{name}' that the AI added",
+                                         lambda lid=lid: _remove_layer(proj, lid)))
+        plan.steps += returning + changing + removing
 
-            if (mc := _call(getattr(_mod("qgis.utils"), "iface", None), "mapCanvas")) is not None:
-                cs, rcls = man.get("canvas_extent"), _qsym("QgsRectangle")
-                if isinstance(cs, (list, tuple)) and len(cs) == 4 and rcls is not None:
-                    with suppress(Exception):
-                        rect = rcls(float(cs[0]), float(cs[1]), float(cs[2]), float(cs[3]))
-                        sc = _bcrs(str(man.get("canvas_crs") or ""), str(man.get("canvas_crs_wkt") or ""))
-                        dcrs = _call(_call(mc, "mapSettings"), "destinationCrs")
-                        if sc is not None and _vcrs(dcrs) and sc != dcrs:
-                            if callable(make_coord_transform):
-                                try:
-                                    xf = make_coord_transform(sc, dcrs, proj)
-                                except TypeError:
-                                    xf = make_coord_transform(sc, dcrs)
-                            else:
-                                xf = xc(sc, dcrs, proj) if (xc := _qsym("QgsCoordinateTransform")) is not None else None
-                            if xf is not None and _has(xf, "transformBoundingBox"):
-                                rect = xf.transformBoundingBox(rect)
-                        _call(mc, "setExtent", rect)
-                if _has(mc, "refreshAllLayers"):
-                    _call(mc, "refreshAllLayers")
-                else:
-                    _call(mc, "refresh")
+    @staticmethod
+    def _plan_layouts(proj: Any, plan: UndoPlan, before: dict, after: dict, now: dict) -> None:
+        for name, xml in after.items():
+            if name in before or name not in now:
+                continue
+            if now[name] == xml:
+                plan.steps.append(UndoStep(f"Remove the layout '{name}' that the AI made", lambda n=name: _remove_layout(proj, n)))
+            else:
+                plan.kept.append(f"The layout '{name}' that the AI made stays: it was changed after the AI finished.")
+        for name, xml in before.items():
+            if name not in after:
+                if name not in now:
+                    plan.steps.append(UndoStep(f"Bring back the layout '{name}' that the AI removed",
+                                               lambda n=name, x=xml: _put_back_layout(proj, n, x)))
+            elif after[name] != xml:
+                if now.get(name) == after[name]:
+                    plan.steps.append(UndoStep(f"Put back the layout '{name}'", lambda n=name, x=xml: _put_back_layout(proj, n, x)))
+                elif name in now:
+                    plan.kept.append(f"The layout '{name}' stays as you changed it after the AI.")
 
-            if _has(proj, "setDirty"):
-                proj.setDirty(True if target.original_project_path else bool(target.was_dirty))
-            stop_and_wait_canvas_rendering()
-            return True, f"Restored project checkpoint: {target.label}"
-        except Exception as exc:
-            return False, f"Restore failed: {exc}"
+    def apply_undo(self, plan: UndoPlan) -> tuple[bool, str]:
+        """Carries out a plan from `plan_undo`, then forgets that checkpoint."""
+        stop_and_wait_canvas_rendering()
+        failed: list[str] = []
+        for step in plan.steps:
+            try:
+                step.apply()
+            except Exception as exc:  # each step stands alone: one that fails must not stop the others
+                _LOG.warning("Undo step failed (%s): %s", step.text, exc)
+                failed.append(step.text)
+        self._drop(plan.checkpoint_id)
+        done = len(plan.steps) - len(failed)
+        if failed:
+            return False, f"Undo put back {done} of {len(plan.steps)} changes. Not done: " + "; ".join(failed)
+        return True, f"Undo put back {done} change{'s' if done != 1 else ''} of the AI ({plan.label})."
+
+    def discard(self, checkpoint_id: str) -> None:
+        self._drop(checkpoint_id)

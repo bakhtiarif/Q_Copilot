@@ -14,12 +14,13 @@ import logging
 import base64
 import datetime
 import html
+import os
 import re
 import time
 from typing import Any
 
-from qgis.PyQt.QtCore import QTimer, Qt, pyqtSignal
-from qgis.PyQt.QtGui import QGuiApplication, QPixmap
+from qgis.PyQt.QtCore import QTimer, Qt, QUrl, pyqtSignal
+from qgis.PyQt.QtGui import QDesktopServices, QGuiApplication, QPixmap
 from qgis.PyQt.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -53,14 +54,13 @@ def format_token_count(n: int, approx: bool = False) -> str:
 def format_duration(sec: float) -> str:
     """Formats elapsed seconds cleanly (`0.8s`, `14.2s`, `1m 18s`)."""
     s = max(0.0, float(sec or 0.0))
-    if s < 60.0:
+    if round(s, 1) < 60.0:
         return f"{s:.1f}s"
-    mins = int(s // 60)
-    rem = int(round(s % 60))
-    if mins < 60:
-        return f"{mins}m {rem:02d}s"
-    hrs = mins // 60
-    return f"{hrs}h {mins % 60:02d}m"
+    total = int(round(s))  # rounded once, so 119.6 s is "2m 00s" and never "1m 60s"
+    if total < 3600:
+        return f"{total // 60}m {total % 60:02d}s"
+    total_min = int(round(s / 60.0))
+    return f"{total_min // 60}h {total_min % 60:02d}m"
 
 
 MAX_ACTIVE_QUOTES = 3
@@ -72,6 +72,20 @@ _BOLD_RE = re.compile(r"\*\*([^\*\n]+)\*\*")
 _ITALIC_RE = re.compile(r"(?<!\*)\*([^\*\n]+)\*(?!\*)")
 _PROTO_RE = "(?:" + "https?" + "://|file:///)"
 _LINK_RE = re.compile(rf"\[([^\]]+)\]\(({_PROTO_RE}[^\s\)]+)\)")
+
+
+def open_chat_link(url: str) -> None:
+    """Opens a link of an answer: a web page in the browser, and for a local file only its folder.
+
+    A file link is never opened itself: the model could point it at a program. Other schemes are ignored."""
+    link = QUrl(str(url or "").strip())
+    scheme = link.scheme().lower()
+    if scheme in ("http", "https"):
+        QDesktopServices.openUrl(link)
+    elif scheme == "file" and link.isLocalFile():
+        folder = os.path.dirname(link.toLocalFile().rstrip("/\\"))
+        if folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
 
 def clean_qt_selection(raw: str) -> str:
@@ -236,9 +250,10 @@ def _prose_to_html(chunk: str, palette: ThemePalette) -> str:
         nonlocal table_rows
         if not table_rows:
             return
+        wide = max(len(r) for r in table_rows) > 4  # every column is kept: smaller text instead of merged cells
         t_html = [
-            f"<table cellspacing='0' cellpadding='5' style='border-collapse:collapse;"
-            f"border:1px solid {palette.border};margin:6px 0;width:100%;'>"
+            f"<table cellspacing='0' cellpadding='{3 if wide else 5}' style='border-collapse:collapse;"
+            f"border:1px solid {palette.border};margin:6px 0;width:100%;{'font-size:11px;' if wide else ''}'>"
         ]
         for r_idx, row in enumerate(table_rows):
             t_html.append("<tr>")
@@ -390,7 +405,8 @@ class AssistantMessageCard(QFrame):
 
         self._body = QLabel(self)
         self._body.setWordWrap(True)
-        self._body.setOpenExternalLinks(True)
+        self._body.setOpenExternalLinks(False)
+        self._body.linkActivated.connect(open_chat_link)
         sel_text = qt_enum(Qt, "TextInteractionFlag.TextBrowserInteraction", "TextBrowserInteraction")
         if sel_text is not None:
             self._body.setTextInteractionFlags(sel_text)
@@ -752,6 +768,33 @@ class ToolExecutionCard(QFrame):
                     logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 627)
 
 
+# Arguments that say what a call will do; shown on the permission card in full, never as a label written by the AI
+_DETAIL_KEYS = (("sql", "SQL"), ("query", "Query"), ("expression", "Expression"), ("formula", "Formula"), ("where", "Filter"),
+                ("filter", "Filter"), ("code", "Code"), ("connection", "Connection"), ("table", "Table"), ("layer", "Layer"),
+                ("layer_id", "Layer"), ("path", "Path"), ("source_path", "From"), ("target_path", "To"), ("destination", "To"),
+                ("output_path", "Output"), ("output", "Output"), ("uri", "Source"), ("feature_ids", "Features"), ("fids", "Features"))
+_LONG_DETAILS = frozenset({"sql", "query", "expression", "formula", "code", "where", "filter"})
+
+
+def call_details_html(args: dict[str, Any]) -> list[str]:
+    parts: list[str] = []
+    for key, label in _DETAIL_KEYS:
+        value = args.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, (list, tuple)):
+            shown = f"{len(value)}: " + ", ".join(str(v) for v in list(value)[:10]) + (" ..." if len(value) > 10 else "")
+        else:
+            shown = str(value)
+        limit = 3000 if key in _LONG_DETAILS else 300
+        text = html.escape(scrub_secrets(shown)[:limit] + ("..." if len(shown) > limit else ""))
+        if key in _LONG_DETAILS:
+            parts.append(f"<b>{label}:</b><pre style='white-space:pre-wrap;margin:2px 0;'>{text}</pre>")
+        else:
+            parts.append(f"<b>{label}:</b> {text}")
+    return parts
+
+
 class ApprovalRequestCard(QFrame):
     """Interactive inline question before a GIS operation that changes something or that the user must know about."""
 
@@ -775,6 +818,7 @@ class ApprovalRequestCard(QFrame):
         lay.setSpacing(6)
 
         parts = [f"<b>Permission Required</b> — {html.escape(human_lbl)}?<br>{html.escape(tool_name)} ({html.escape(question.danger)})"]
+        parts += call_details_html(args or {})
         parts += [f"<span style='white-space: pre-wrap;'><b>Please check:</b> {html.escape(scrub_secrets(text)[:2000])}</span>"
                   for text in question.notices]
         if question.outside_paths:
