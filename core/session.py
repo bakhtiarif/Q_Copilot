@@ -49,7 +49,7 @@ from .spatial_harness import (
     preflight_check_tool_call,
     select_domain_skills_prompt,
 )
-from .tool_registry import META_TOOL_SPECS, ToolRegistry
+from .tool_registry import META_TOOL_SPECS, AmbiguousLayerError, ToolRegistry, tool_error
 
 MAX_AGENT_STEPS = 50
 MAX_FREE_META_TURNS = 12
@@ -424,23 +424,38 @@ class QCopilotSession(QObject):
     def _preflight_on_main_thread(self, waiter_id: str, tool_name: str, args: object) -> None:
         """Checks a call on the Main Qt Thread before anybody is asked, and collects what the question must say."""
         parsed = args if isinstance(args, dict) else {}
-        spec = self._registry.get_tool(tool_name)
-        refusal = spec.run_precheck(parsed)
-        if refusal is not None:
-            pf = {"ok": False, "refusal": refusal}
-        else:
-            try:
-                pf = preflight_check_tool_call(tool_name, parsed)
-            except Exception as exc:
-                pf = {"ok": True, "auto_healed": [], "_pf_note": str(exc)}
-            pf["outside_paths"] = paths_outside_folders(tool_name, parsed, self._settings)
-            pf["notices"] = spec.collect_notices(parsed)
+        try:
+            pf = self._preflight_checks(tool_name, parsed)
+        except AmbiguousLayerError as exc:  # a layer name that several layers have: nothing is asked or run
+            pf = {"ok": False, "refusal": exc.as_error()}
         with self._lock:
             entry = self._waiters.get(waiter_id)
         if entry is not None:
             ev, box = entry
             box["pf"] = pf
             ev.set()
+
+    def _preflight_checks(self, tool_name: str, parsed: dict[str, Any]) -> dict[str, Any]:
+        spec = self._registry.get_tool(tool_name)
+        refusal = spec.run_precheck(parsed)
+        if refusal is not None:
+            return {"ok": False, "refusal": refusal}
+        if tool_name in ("load_open_dataset", "fetch_osm_overpass"):  # area (layer / map view) and output folder need QGIS objects
+            from ..tools.open_datasets import resolve_open_dataset_on_main
+
+            resolve_open_dataset_on_main(parsed, self._settings)
+        try:
+            pf = preflight_check_tool_call(tool_name, parsed)  # may auto-heal `parsed` in place
+        except AmbiguousLayerError:
+            raise
+        except Exception as exc:  # an unchecked call must not run as if it had passed
+            logging.getLogger("q_copilot").warning("Pre-flight check of %s failed", tool_name, exc_info=True)
+            return {"ok": False, "refusal": tool_error(
+                f"The safety check before `{tool_name}` failed, so it did not run: {type(exc).__name__}: {exc}",
+                code="PREFLIGHT_FAILED", suggestion="Check the layer and arguments, or tell the user what failed.")}
+        pf["outside_paths"] = paths_outside_folders(tool_name, parsed, self._settings)
+        pf["notices"] = spec.collect_notices(parsed)
+        return pf
 
     def _execute_on_main_thread(
         self,
@@ -1139,6 +1154,8 @@ class QCopilotSession(QObject):
                                         sym_qa_obj = ex_box.get("sym_qa")
                                         if pf.get("auto_healed") and isinstance(payload_obj, dict):
                                             payload_obj["_auto_healed"] = pf["auto_healed"]
+                                        if pf.get("warnings") and isinstance(payload_obj, dict):
+                                            payload_obj["_warnings"] = pf["warnings"]
                                         self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
 
                     if isinstance(payload_obj, dict) and payload_obj.get("_error"):

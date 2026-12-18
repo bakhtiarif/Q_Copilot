@@ -48,7 +48,7 @@ class ChatTestCase(unittest.TestCase):
     """A chat with two tools: `files` (action rename or delete) and `add_data` (uri)."""
 
     def setUp(self):
-        self.ran, self.asked, self.shown, self.offered = [], [], [], []
+        self.ran, self.asked, self.shown, self.offered, self.payloads = [], [], [], [], []
         self.registry = reg.ToolRegistry()
         files = {"action": {"type": "string", "enum": ["rename", "delete"]}, "path": TEXT}
         self.registry.register(reg.ToolSpec(
@@ -62,6 +62,8 @@ class ChatTestCase(unittest.TestCase):
 
     def run_tool(self, args):
         self.ran.append(args)
+        if args.get("path") == "roads":  # a handler that finds two layers called roads
+            raise reg.AmbiguousLayerError("roads", [{"id": "roads_a"}, {"id": "roads_b"}])
         return {"status": "done"}
 
     def chat(self, *calls, mode="careful", answers=()):
@@ -86,6 +88,7 @@ class ChatTestCase(unittest.TestCase):
         session.approval_needed.connect(user)
         session.question_needed.connect(lambda _run, tc_id, _args: session.submit_question_answer(tc_id, "stop"))
         session.tool_finished.connect(lambda _run, _tc, _tool, result: results.append(result.get("code") or result.get("status")))
+        session.tool_finished.connect(lambda _run, _tc, _tool, result: self.payloads.append(result))
         session.run_completed.connect(lambda *a: finished.append(a))
         with mock.patch.object(session, "_stream_completion", side_effect=stream):
             session.send_message("Load the data")
@@ -127,6 +130,45 @@ class FlowTests(ChatTestCase):
     def test_ask_mode_is_read_only(self):
         self.assertEqual(self.chat(RENAME, mode="ask"), ["READ_ONLY_MODE"])
         self.assertEqual((self.asked, self.ran), ([], []))
+
+
+class PreflightTests(ChatTestCase):
+    """The spatial check before a call: its errors and warnings reach the model, and a broken check stops the call."""
+
+    def test_a_preflight_that_fails_refuses_the_call(self):
+        with mock.patch.object(se, "preflight_check_tool_call", side_effect=RuntimeError("CRS lookup broke")):
+            self.assertEqual(self.chat(RENAME, mode="autopilot"), ["PREFLIGHT_FAILED"])
+        self.assertIn("CRS lookup broke", self.payloads[0]["_error"])
+        self.assertEqual((self.asked, self.ran), ([], []))
+
+    def test_a_layer_name_that_two_layers_have_is_refused_before_anybody_is_asked(self):
+        ambiguous = reg.AmbiguousLayerError("roads", [{"id": "roads_a"}, {"id": "roads_b"}])
+        with mock.patch.object(se, "preflight_check_tool_call", side_effect=ambiguous):
+            self.assertEqual(self.chat(RENAME), ["AMBIGUOUS_LAYER"])
+        self.assertEqual(self.payloads[0]["facts"]["layers"], [{"id": "roads_a"}, {"id": "roads_b"}])
+        self.assertEqual((self.asked, self.ran), ([], []))
+
+    def test_a_tool_that_finds_two_layers_returns_their_ids(self):
+        self.assertEqual(self.chat(("files", {"action": "rename", "path": "roads"}), mode="autopilot"), ["AMBIGUOUS_LAYER"])
+        self.assertIn("roads_b", json.dumps(self.payloads[0]))
+
+    def test_the_area_and_folder_of_an_osm_download_are_found_on_the_main_thread(self):
+        self.registry.register(reg.ToolSpec(name="fetch_osm_overpass", description="d", danger="read", handler=self.run_tool,
+                                            parameters={"type": "object", "properties": {"tag_key": TEXT}}))
+
+        def resolve(args, _settings=None):
+            args["_bbox"] = [106.8, -6.3, 106.9, -6.2]
+
+        with mock.patch.object(load("tools.open_datasets"), "resolve_open_dataset_on_main", side_effect=resolve) as called:
+            self.assertEqual(self.chat(("fetch_osm_overpass", {"tag_key": "amenity"}), mode="autopilot"), ["done"])
+        self.assertEqual(called.call_count, 1)
+        self.assertEqual(self.ran[0]["_bbox"], [106.8, -6.3, 106.9, -6.2])
+
+    def test_warnings_of_the_check_reach_the_model(self):
+        checked = {"ok": True, "auto_healed": [], "warnings": ["The layers do not overlap."]}
+        with mock.patch.object(se, "preflight_check_tool_call", return_value=checked):
+            self.assertEqual(self.chat(RENAME, mode="autopilot"), ["done"])
+        self.assertEqual(self.payloads[0]["_warnings"], ["The layers do not overlap."])
 
 
 class OutsideFolderTests(ChatTestCase):

@@ -150,6 +150,19 @@ def tool_error(message: str, code: str = "TOOL_ERROR", suggestion: str = "", **f
     return out
 
 
+class AmbiguousLayerError(LookupError):
+    """A layer was named, but several layers in the project have that name: only one of them is meant."""
+
+    def __init__(self, ref: str, layers: list[dict[str, Any]]) -> None:
+        self.ref = ref
+        self.layers = layers
+        super().__init__(f"{len(layers)} layers are called '{ref}', so it is not clear which one is meant. Nothing was done.")
+
+    def as_error(self) -> dict[str, Any]:
+        return tool_error(str(self), code="AMBIGUOUS_LAYER", layers=self.layers[:20],
+                          suggestion="Find out which one is meant and call again with its layer ID.")
+
+
 def arg_flag(args: dict[str, Any], name: str, default: bool = False) -> bool:
     """Yes/no argument of a tool call; some models send the text "false", which Python would take as true."""
     value = (args or {}).get(name)
@@ -216,6 +229,8 @@ class ToolSpec:
             return None
         try:
             res = self.precheck(args or {})
+        except AmbiguousLayerError as exc:
+            return exc.as_error()
         except Exception:
             return tool_error("Tool precheck failed.", code="PRECHECK_FAILED")
         if isinstance(res, dict) and "_error" in res:
@@ -329,7 +344,10 @@ class ToolRegistry:
         call_args, error = spec.check(args, internal=True)
         if error is not None:
             return error
-        res = spec.handler(call_args)
+        try:
+            res = spec.handler(call_args)
+        except AmbiguousLayerError as exc:
+            return exc.as_error()
         return res if isinstance(res, dict) else {"result": res}
 
     def suggest_for_prompt(self, prompt_text: str, *, read_only: bool = False, limit: int = 6) -> list[str]:
