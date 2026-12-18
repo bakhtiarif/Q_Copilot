@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.1.2
+version=1.2.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -30,6 +30,19 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis,editing,field calculator,open data
 changelog=
+    1.2.0
+    - Some steps are asked every time, in every mode including Autopilot: steps that would throw away unsaved work (your edits, a temporary layer, an unsaved project), open or write a file outside your connected folders, or let a Processing tool run Python code, start another program or send a file to a web address
+    - The permission card shows the tool, its danger level, any path outside your folders, the code to check and what would be lost. It no longer shows a label written by the AI
+    - Careful mode: "Allow for Session" covers one tool and one action only. Deleting, overwriting and saving edits are asked every time, and Processing tools that run SQL or import into a database count as destructive
+    - Arguments are checked before a tool runs: an unknown argument name, value or type is refused and nothing is changed. Hidden arguments (names starting with an underscore) from the AI are ignored, so it cannot, for example, save open data outside your folders
+    - Exports keep your data: exporting to an existing GeoPackage adds a table and leaves the other tables alone, existing files and tables are replaced only with overwrite=true, KML and XLSX exports write real KML and XLSX files, and exporting to a GeoPackage connection works on QGIS 3.44
+    - Connected folders: deleted files go to the Recycle Bin (Trash), a delete needs a path and never removes the connected folder itself, copy and move never overwrite unless asked, renaming or moving a loaded file keeps its layer in the project, and the text file writer only writes text files and keeps Windows line endings intact
+    - Projects and layers: opening or creating a project refuses to drop unsaved work, a broken project file no longer closes the current project, and removing a layer says how many features or edits would be lost and is refused when several layers share its name
+    - Layouts and styles are kept: a new print layout whose name is taken gets a number, for example "Map (2)". Style, label and raster changes touch only the settings that are asked for, and replacing classes or rule-based labels needs replace=true. Labels work for field names with spaces, and hillshade accepts azimuth 0 and altitude 0
+    - GeoQC: a PARTIAL verdict when no error was found but not everything could be checked, and no false overlaps along long straight edges in degree data. Repairs keep every feature (layers with more than 200,000 features are refused), never overwrite the source layer, leave a missing CRS empty, respect a threshold of 0, and split roads where they cross, with every split pinned for review
+    - SRGI2013: correct EPSG codes for Indonesia (geographic EPSG:9470, UTM EPSG:9476-9482 north and EPSG:9487-9494 south). Data outside Indonesia gets its local UTM zone without the Indonesian note
+    - Chat: English commands are recognised, so English requests are carried out with tools, and concept questions such as "what is a buffer?" are answered in text without forcing a tool. The panel, cards and reports are in English; the AI still replies in your language
+    - README: connecting a cloud or local AI model, using Q-Copilot, where your data is processed, troubleshooting, and using it outside Indonesia
     1.1.2
     - Qt6 compatibility check: the raster pseudocolor fallback uses the fully scoped enum QgsColorRampShader.Type.Interpolated
     1.1.1
