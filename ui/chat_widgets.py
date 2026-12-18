@@ -31,9 +31,10 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
+from ..core.approval import Approval
 from ..core.compat import qt_enum
 from ..core.output_guard import humanize_tool_call, scrub_ai_slop, summarize_tool_outcome
-from ..core.profiles import scrub_payload
+from ..core.profiles import scrub_payload, scrub_secrets
 from .theme import ThemePalette
 
 def format_token_count(n: int, approx: bool = False) -> str:
@@ -357,7 +358,7 @@ class UserMessageBubble(QFrame):
 
         now_dt = datetime.datetime.now()
         ts_lbl = QLabel(now_dt.strftime("%H:%M:%S"), self)
-        ts_lbl.setToolTip(f"Dikirim pada {now_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+        ts_lbl.setToolTip(f"Sent at {now_dt.strftime('%Y-%m-%d %H:%M:%S')}")
         ts_lbl.setStyleSheet(f"color:{palette.text_muted};font-size:10.5px;")
         align_r = qt_enum(Qt, "AlignmentFlag.AlignRight", "AlignRight")
         if align_r is not None:
@@ -368,7 +369,7 @@ class UserMessageBubble(QFrame):
 class AssistantMessageCard(QFrame):
     """
     Displays anti-slop Q-Copilot responses with selectable rich Markdown,
-    contextual right-click `Quote ke Input` / `Kerjakan Ini` actions, and
+    contextual right-click `Quote to Input` / `Act on This` actions, and
     up to 2 conditional, project-grounded clickable Next-Action Chips.
     """
 
@@ -437,18 +438,18 @@ class AssistantMessageCard(QFrame):
         menu = QMenu(self)
         if sel_raw:
             payload = build_quote_payload(sel_raw, full_md, "Assistant")
-            act_quote = menu.addAction("❝  Quote ke Input")
+            act_quote = menu.addAction("❝  Quote to Input")
             act_quote.triggered.connect(lambda _c=False, p=payload: self.quote_requested.emit(p))
 
-            act_exec = menu.addAction("▸  Kerjakan Ini")
+            act_exec = menu.addAction("▸  Act on This")
             act_exec.triggered.connect(lambda _c=False, p=payload: self.act_on_selection_requested.emit(p))
         else:
             card_payload = build_quote_payload(full_md[:MAX_QUOTE_CHARS], full_md, "Assistant")
-            act_quote_card = menu.addAction("❝  Quote Kartu Ini ke Input")
+            act_quote_card = menu.addAction("❝  Quote This Card to Input")
             act_quote_card.setEnabled(bool(card_payload))
             act_quote_card.triggered.connect(lambda _c=False, p=card_payload: self.quote_requested.emit(p))
 
-            act_exec_dis = menu.addAction("▸  Kerjakan Ini (blok teks dulu)")
+            act_exec_dis = menu.addAction("▸  Act on This (select text first)")
             act_exec_dis.setEnabled(False)
 
         menu.addSeparator()
@@ -457,7 +458,7 @@ class AssistantMessageCard(QFrame):
         act_copy.setEnabled(bool(sel_raw))
         act_copy.triggered.connect(lambda _c=False, t=sel_raw: _copy_to_clipboard(t))
 
-        act_copy_all = menu.addAction("Copy Semua Jawaban")
+        act_copy_all = menu.addAction("Copy Full Answer")
         act_copy_all.setEnabled(bool(full_md))
         act_copy_all.triggered.connect(lambda _c=False, t=full_md: _copy_to_clipboard(t))
 
@@ -565,9 +566,9 @@ class AssistantMessageCard(QFrame):
                 tok_seg += f" · ⚡ {format_token_count(cached_t)} cached"
             parts.append(tok_seg)
         if status == "step_limit_reached":
-            parts.append("batas step tercapai")
+            parts.append("step limit reached")
         elif status == "incomplete":
-            parts.append("BELUM SELESAI")
+            parts.append("INCOMPLETE")
         elif status and status != "done":
             parts.append(status)
 
@@ -575,16 +576,16 @@ class AssistantMessageCard(QFrame):
             self._meta.setText(" · ".join(parts))
             tip_lines = []
             if started_at or finished_at:
-                tip_lines.append(f"Mulai: {started_at or '-'} · Selesai: {finished_at or '-'}")
+                tip_lines.append(f"Started: {started_at or '-'} · Finished: {finished_at or '-'}")
             if elapsed > 0:
-                tip_lines.append(f"Durasi penyelesaian: {elapsed:.2f} detik")
+                tip_lines.append(f"Completion time: {elapsed:.2f} seconds")
             if in_t or out_t:
-                est_note = " (estimasi lokal)" if est else ""
+                est_note = " (local estimate)" if est else ""
                 tip_lines.append(
-                    f"Input: {in_t:,} token · Output: {out_t:,} token · Total: {in_t + out_t:,} token{est_note}"
+                    f"Input: {in_t:,} tokens · Output: {out_t:,} tokens · Total: {in_t + out_t:,} tokens{est_note}"
                 )
                 if cached_t > 0:
-                    tip_lines.append(f"Prompt cache hit: {cached_t:,} token")
+                    tip_lines.append(f"Prompt cache hit: {cached_t:,} tokens")
             if tip_lines:
                 self._meta.setToolTip("\n".join(tip_lines))
             if status in ("incomplete", "failed"):
@@ -610,15 +611,13 @@ class ToolExecutionCard(QFrame):
         args: dict[str, Any],
         palette: ThemePalette,
         parent: QWidget | None = None,
-        lang: str = "id",
     ) -> None:
         super().__init__(parent)
         self.setObjectName("ToolCard")
         self._tool_name = tool_name
         self._args = scrub_payload(args or {})
         self._palette = palette
-        self._lang = lang or "id"
-        self._human_label = humanize_tool_call(tool_name, self._args, lang=self._lang)
+        self._human_label = humanize_tool_call(tool_name, self._args)
         self._plain_activity_text = self._human_label
         self._t0 = time.monotonic()
         start_dt = datetime.datetime.now()
@@ -653,7 +652,7 @@ class ToolExecutionCard(QFrame):
 
         self._time_lbl = QLabel(f"{self._started_hms} · 0.0s", self)
         self._time_lbl.setStyleSheet(f"color:{palette.text_muted};font-size:10.5px;")
-        self._time_lbl.setToolTip(f"Dieksekusi pukul {self._started_iso} (sedang berjalan...)")
+        self._time_lbl.setToolTip(f"Started at {self._started_iso} (running...)")
         hdr.addWidget(self._time_lbl)
         lay.addLayout(hdr)
 
@@ -672,7 +671,7 @@ class ToolExecutionCard(QFrame):
 
     @property
     def source_label(self) -> str:
-        return "Aktivitas" if self._lang == "id" else "Activity"
+        return "Activity"
 
     def current_quote_payload(self) -> dict[str, str]:
         """Returns a quote payload if the user highlighted text on this activity line."""
@@ -688,7 +687,7 @@ class ToolExecutionCard(QFrame):
         payload = build_quote_payload(target_txt, self._plain_activity_text, self.source_label)
 
         menu = QMenu(self)
-        act_quote = menu.addAction("❝  Quote Aktivitas ke Input")
+        act_quote = menu.addAction("❝  Quote Activity to Input")
         act_quote.setEnabled(bool(payload))
         act_quote.triggered.connect(lambda _c=False, p=payload: self.quote_requested.emit(p))
 
@@ -715,7 +714,7 @@ class ToolExecutionCard(QFrame):
         end_hms = datetime.datetime.now().strftime("%H:%M:%S")
         self._time_lbl.setText(f"{self._started_hms} · {format_duration(el)}")
         self._time_lbl.setToolTip(
-            f"Mulai eksekusi: {self._started_iso}\nSelesai: {end_hms}\nDurasi: {el:.2f} detik"
+            f"Started: {self._started_iso}\nFinished: {end_hms}\nDuration: {el:.2f} seconds"
         )
 
         is_err = isinstance(result, dict) and bool(result.get("_error"))
@@ -724,7 +723,7 @@ class ToolExecutionCard(QFrame):
             color = "#D97706" if is_err else "#16A34A"
             self._badge.setStyleSheet(f"color:{color};font-weight:700;")
 
-        outcome_suffix = summarize_tool_outcome(result, lang=self._lang)
+        outcome_suffix = summarize_tool_outcome(result)
         if outcome_suffix:
             self._plain_activity_text = f"{self._human_label} · {outcome_suffix}"
             self._title.setText(
@@ -754,7 +753,7 @@ class ToolExecutionCard(QFrame):
 
 
 class ApprovalRequestCard(QFrame):
-    """Interactive inline confirmation card for write/destructive GIS operations in `Careful` mode."""
+    """Interactive inline question before a GIS operation that changes something or that the user must know about."""
 
     decision_submitted = pyqtSignal(str, str)
 
@@ -763,34 +762,41 @@ class ApprovalRequestCard(QFrame):
         tc_id: str,
         tool_name: str,
         args: dict[str, Any],
-        danger: str,
+        question: Approval,
         parent: QWidget | None = None,
-        lang: str = "id",
     ) -> None:
         super().__init__(parent)
         self.setObjectName("ApprovalCard")
         self._tc_id = tc_id
-        human_lbl = humanize_tool_call(tool_name, args or {}, lang=lang)
+        human_lbl = humanize_tool_call(tool_name, args or {})
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(6)
 
-        hdr_prefix = "Konfirmasi Izin" if (lang or "id") == "id" else "Permission Required"
-        lbl = QLabel(
-            f"<b>{hdr_prefix}</b> — {html.escape(human_lbl)}?",
-            self,
-        )
-        lbl.setWordWrap(True)
-        lay.addWidget(lbl)
+        parts = [f"<b>Permission Required</b> — {html.escape(human_lbl)}?<br>{html.escape(tool_name)} ({html.escape(question.danger)})"]
+        parts += [f"<span style='white-space: pre-wrap;'><b>Please check:</b> {html.escape(scrub_secrets(text)[:2000])}</span>"
+                  for text in question.notices]
+        if question.outside_paths:
+            shown = "<br>".join(html.escape(scrub_secrets(p)[:200]) for p in question.outside_paths[:5])
+            more = f"<br>and {len(question.outside_paths) - 5} more" if len(question.outside_paths) > 5 else ""
+            parts.append(f"<b>Outside your Connected Folders:</b><br>{shown}{more}")
+        if question.session_key:
+            parts.append(f"“Allow for Session” only covers {html.escape(question.session_scope)}. "
+                         "Calls that delete or overwrite something are asked every time.")
+        for part in parts:
+            lbl = QLabel(part, self)
+            lbl.setWordWrap(True)
+            lay.addWidget(lbl)
 
         btns = QHBoxLayout()
         self._b_once = QPushButton("Allow Once", self)
         self._b_once.setProperty("accent", True)
         self._b_once.clicked.connect(lambda: self._decide("allow_once", "Allowed once"))
 
-        self._b_sess = QPushButton("Allow Tool for Session", self)
+        self._b_sess = QPushButton("Allow for Session", self)
         self._b_sess.clicked.connect(lambda: self._decide("allow_session", "Allowed for session"))
+        self._b_sess.setVisible(question.session_key is not None)  # None: asked every time
 
         self._b_deny = QPushButton("Deny", self)
         self._b_deny.setProperty("danger", True)

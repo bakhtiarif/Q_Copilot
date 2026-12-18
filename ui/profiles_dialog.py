@@ -254,7 +254,7 @@ class ProviderProfilesDialog(QDialog):
         right.addWidget(QLabel("Custom Spatial Instructions (optional — appended to system prompt):"))
         self._ed_custom = QPlainTextEdit(self)
         self._ed_custom.setPlaceholderText(
-            "Example: Default to SRGI2013 / DGN95 UTM Zone 48S (EPSG:23888 or EPSG:32748) for West Java/Sumatra datasets."
+            "Example: Default to SRGI2013 UTM Zone 48S (EPSG:9488) or WGS 84 (EPSG:32748) for West Java/Sumatra datasets."
         )
         self._ed_custom.setPlainText(settings.custom_instructions)
         self._ed_custom.setMaximumHeight(90)

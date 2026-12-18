@@ -11,9 +11,102 @@
 - **Connected Folders & QGIS Browser Connections Bridge**: Explicit `Active` + `Read-Only` / `Read & Write` governance for local GIS folders (with Windows NTFS lock protection) and all 13 saved QGIS Browser connection families (PostGIS, MS SQL, Oracle, SpatiaLite, WMS/WMTS, WFS/OGC API-Features, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, and SensorThings) with zero credential exposure via `QgsAuthManager`.
 
 ## Installation
-1. In QGIS, open **Plugins -> Manage and Install Plugins... -> Install from ZIP**.
-2. Select `q_copilot.zip` and click **Install Plugin**.
-3. Open **Q-Copilot** from the toolbar or **Plugins -> Q-Copilot**, click **API Profiles**, and configure your preferred LLM endpoint and model.
+1. **Get the plugin.** In QGIS, open **Plugins -> Manage and Install Plugins...** and search for *Q-Copilot*. If it is not listed, download the ZIP from its [page in the QGIS plugin repository](https://plugins.qgis.org/plugins/q_copilot/), then use **Install from ZIP** in the same dialog. Do not install the **Code -> Download ZIP** file from GitHub: its folder name is not a valid plugin name.
+2. **Open the panel** from the toolbar, from **Plugins -> Q-Copilot**, or with `Ctrl+Shift+G`.
+3. **Connect an AI model**, as described below.
+
+## Connect an AI model
+Q-Copilot does not include an AI model. Use a cloud provider with your own API key, or a model that runs on your computer.
+
+### Cloud provider (OpenRouter, Google Gemini, OpenAI)
+1. Create an API key on the provider's website. The provider bills you for usage under its own terms.
+2. In the panel, click **API Profiles** and select the provider in the list.
+3. Paste the key in **API Key**. Click **Fetch /models** to choose a model, or type its ID in **Model ID**.
+4. Click **Test Connection**, then **Save & Set Active**.
+
+For another OpenAI-compatible service, click **+ New**, set **Provider Type** to *Custom OpenAI-Compatible Endpoint*, and enter its **Base URL**.
+
+### Local model (Ollama, LM Studio, vLLM)
+1. Install the model server and download a model that supports tool calling, for example `ollama pull qwen2.5-coder:7b`.
+2. In **API Profiles**, select **Local Ollama / vLLM**. The default **Base URL** is Ollama's, `http://127.0.0.1:11434/v1`; LM Studio normally uses `http://127.0.0.1:1234/v1`. No API key is needed.
+3. Choose the model, click **Test Connection**, then **Save & Set Active**.
+
+Small local models make more mistakes with tools than large ones, and speed depends on your computer.
+
+### Model options
+- **Supports Function Tools** must be on, and the model must support it, for the AI to work in QGIS instead of only answering in text.
+- **Image Vision** sends map renders and attached images to the model. Turn it off for text-only models.
+
+## Using Q-Copilot
+Type a request and press `Enter`. Type `@` to mention a layer, or drag layers from the **Layers** panel into the message. You can also type `geo <request>` in the QGIS Locator Bar (`Ctrl+K`).
+
+Examples:
+- *What layers are in this project, and do they all use the same CRS?*
+- *Buffer @Roads by 100 m and clip the result to @District.*
+- *Check @Parcels for overlaps and gaps.*
+- *Style @Population as a choropleth on the density field, with labels.*
+- *Load the administrative boundaries and elevation for the current map view.*
+
+Controls under the message box:
+
+| Control | Options |
+|---|---|
+| Permission | **Ask (RO)**: reads and advises, changes nothing. **Careful** (default): asks before each change, with **Allow Once**, **Allow for Session** (this tool and action only) or **Deny**. Deleting, overwriting and saving edits are asked every time. **Autopilot**: makes changes without asking, with the exceptions below. |
+| Effort | How many steps the AI may take per request: **Low** (6), **Medium** (14, default), **High** (28), **Max** (45). More steps use more tokens. |
+| **+** | Attach files, images or layers, and open **Folders** and **Data Connections**. |
+
+- **Folders and Data** decide where the AI's folder and database tools work. Use **Folders** to connect a folder and **Data** to activate a QGIS Browser connection, each as *Read-Only* or *Read & Write*.
+- **Some steps are asked every time**, also in *Autopilot*. Q-Copilot asks before a step would:
+  - throw away unsaved work, such as your edits, a temporary layer, or an unsaved project. The question lists what would be lost;
+  - open or write a file outside your connected folders. The question shows the path;
+  - run Python code, start another program, or send a file to a web address through a Processing tool. Normal raster calculator formulas and SQL texts are not asked about.
+- **Existing files and GeoPackage tables** are not replaced by an export, a saved style, a text file, a Processing output, or a copied or moved file, unless overwriting is explicitly requested. Exporting to an existing GeoPackage adds a table and leaves the other tables alone. Files that the AI deletes go to the Recycle Bin (Trash).
+- **Quality checks (GeoQC)** end with a verdict: PASS, FAIL, or PARTIAL when no error was found but not everything could be checked. Repairs go to a new layer, and doubtful places are pinned in `QC_Review_<layer>` for you to check. Road repair also splits roads where they cross. It cannot tell a flyover from a junction, so check those pins.
+- **Your layouts and styles** are kept too. A new print layout gets a number behind its name when that name is taken. Styling and labelling change only the settings you ask for, so your classes and other settings stay.
+- **Undo** restores the project as it was before the last AI change. It does not revert edits already saved to a file or database, or delete exported files. Keep a backup of important data.
+- **Python code written by the AI** runs only after you have seen it. It opens in the QGIS Python Console editor for you to review and run. The only exceptions are Processing tools that can run code themselves, such as *Advanced Python field calculator* and the GDAL *Raster calculator*: Q-Copilot shows the code and asks first.
+
+## Where your data is processed
+**GIS processing runs on your computer.** Overlays, buffers, GeoQC, styling, layouts and exports are done by QGIS itself. The AI model only decides which tool to run and with which settings. Layers that come from a database or web service are still read from that server.
+
+**The AI model runs where your profile points:** the provider's servers for a cloud profile, or your own computer for a local one. Q-Copilot talks to it directly, with no relay server and no telemetry.
+
+| Sent to the AI model | Not sent automatically |
+|---|---|
+| Your messages and the chat history | Your data files as a whole |
+| Project summary with every message: project file path, layer names, CRS, field names, feature counts, map extent | Full geometry of layers and processing results |
+| Results of the tools it uses, for example attribute rows (up to 500 per call), statistics, coordinates, or the contents of a file it reads | Files and databases the AI has not opened |
+| Map renders and attached images, when **Image Vision** is on | |
+
+- **Ask mode is not a privacy setting.** It prevents changes, but what the AI reads is still sent to the model.
+- **For confidential data**, use a local model on your own computer. Basemaps, geocoding, OpenStreetMap, STAC and open datasets still contact their own online services, so avoid those tools too.
+- **API keys are saved in your QGIS user settings without encryption.** On a shared computer, use a separate user account and a key you can revoke.
+
+## Troubleshooting
+| Problem | What to do |
+|---|---|
+| *Profile ... is incomplete* | Open **API Profiles** and fill in the API key and model. |
+| Connection test fails | Check the key, Base URL and model ID, and your credit with the provider. Behind a proxy, set it in **Settings -> Options -> Network**. |
+| A local model does not respond | Start the model server, and check that the Base URL ends in `/v1` and the model is downloaded. |
+| The AI only describes steps, or the task is marked *Incomplete* | Use a model with tool calling and turn on **Supports Function Tools**. |
+| A tool *requires write permission* | Switch **Permission** from *Ask* to *Careful*. |
+| *Limit of ... steps reached* | Click the chip to continue, or raise **Effort**. |
+| `CRS_GUARD` | The layer is in degrees, so metres would be misread. Ask the AI to reproject it first. |
+| `SPATIAL_DISJOINT_UNSOLVABLE` | The two layers do not overlap. Check that each has the right CRS. |
+| Access to a file is denied | Add its folder in **Folders**, with *Read & Write* if files must be saved. |
+
+Report other problems on the [issue tracker](https://github.com/bakhtiarif/Q_Copilot/issues). Remove API keys and confidential data first.
+
+AI results can be wrong. Check the CRS, parameters and output before using them for a decision.
+
+## Using it outside Indonesia
+Q-Copilot works with data from any country: the suggested UTM zone is calculated from the location of your data. The AI answers in the language you write in, while the panel and reports are in English. Some features are specific to Indonesia: the GeoQC presets, the SRGI2013 datum note, and the BMKG and BIG datasets. For other national datums, such as ETRS89, NAD83 or GDA2020, tell the AI which EPSG code to use.
+
+## Development
+- Run the tests from the plugin folder with QGIS's Python, for example `python-qgis-ltr.bat -m unittest discover -s tests -t .`
+- Build the ZIP from a commit with `git archive --format=zip --prefix=q_copilot/ -o ../q_copilot.zip HEAD`. The `tests` folder is left out.
+
+To let an external agent such as Claude Code or Antigravity operate QGIS instead, see [Q-Copilot MCP](https://github.com/bakhtiarif/qcopilot_mcp).
 
 ## Authorship & Acknowledgments
 - Authored and maintained by **Bakhtiar Arif**, developed with AI-assisted engineering and human geospatial review.

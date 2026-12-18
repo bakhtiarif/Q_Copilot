@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""What the chat asks the user before a tool runs, and what it remembers."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from qgis.PyQt.QtCore import QCoreApplication
+from qgis.PyQt.QtWidgets import QLabel, QPushButton
+
+from ._support import load, start_qgis
+
+approval = load("core.approval")
+profiles = load("core.profiles")
+reg = load("core.tool_registry")
+se = load("core.session")
+widgets = load("ui.chat_widgets")
+
+OUTSIDE = os.path.join(tempfile.gettempdir(), "elsewhere", "a.gpkg")
+TEXT = {"type": "string"}
+RENAME, DELETE = ("files", {"action": "rename"}), ("files", {"action": "delete"})
+UNSAVED = ("files", {"action": "rename", "path": "unsaved"})  # `files` says that this path would lose work
+LOST = ("12 features would be lost",)
+
+
+class _Settings:
+    """In-memory settings: never touches the user's QGIS profile."""
+
+    def __init__(self, mode):
+        self.permission_mode, self.effort_level, self.custom_instructions = mode, "medium", ""
+
+    def get(self, _key, default=""):
+        return default
+
+    def set(self, _key, _value):
+        pass
+
+    def active_profile(self):
+        return profiles.ProviderProfile(id="t", name="t", provider_kind="local", base_url="http://127.0.0.1:9/v1", model="m")
+
+
+@unittest.skipIf(start_qgis() is None, "needs a headless QGIS (python-qgis)")
+class ChatTestCase(unittest.TestCase):
+    """A chat with two tools: `files` (action rename or delete) and `add_data` (uri)."""
+
+    def setUp(self):
+        self.ran, self.asked, self.shown, self.offered = [], [], [], []
+        self.registry = reg.ToolRegistry()
+        files = {"action": {"type": "string", "enum": ["rename", "delete"]}, "path": TEXT}
+        self.registry.register(reg.ToolSpec(
+            name="files", description="d", danger="write", handler=self.run_tool,
+            parameters={"type": "object", "properties": files, "required": ["action"]},
+            dynamic_danger=lambda a: "destructive" if a["action"] == "delete" else "write",
+            precheck=lambda a: reg.tool_error("No such file.", code="FILE_NOT_FOUND") if a.get("path") == "missing" else None,
+            notices=lambda a: [approval.Notice(LOST[0])] if a.get("path") == "unsaved" else []))
+        self.registry.register(reg.ToolSpec(name="add_data", description="d", danger="write", handler=self.run_tool,
+                                            parameters={"type": "object", "properties": {"uri": TEXT}}))
+
+    def run_tool(self, args):
+        self.ran.append(args)
+        return {"status": "done"}
+
+    def chat(self, *calls, mode="careful", answers=()):
+        """Plays a model that makes these (tool, arguments) calls in turn; returns "done" or the error code of each call."""
+        session = se.QCopilotSession(settings=_Settings(mode), registry=self.registry, context_provider=dict,
+                                     on_before_first_write=lambda *_a: None)
+        self.addCleanup(session.shutdown)
+        replies = [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+            for i, (name, args) in enumerate(calls)]
+        answers, results, finished = iter(answers), [], []
+
+        def stream(_run, _profile, _messages, tools, *_rest):
+            self.offered.append({t["function"]["name"] for t in tools})
+            return {"assistant_message": replies.pop(0) if replies else {"role": "assistant", "content": "Done."}}
+
+        def user(_run, tc_id, _tool, args, question):
+            self.asked.append(question)
+            self.shown.append(args)
+            session.submit_approval(tc_id, next(answers, "allow_once"))
+
+        session.approval_needed.connect(user)
+        session.question_needed.connect(lambda _run, tc_id, _args: session.submit_question_answer(tc_id, "stop"))
+        session.tool_finished.connect(lambda _run, _tc, _tool, result: results.append(result.get("code") or result.get("status")))
+        session.run_completed.connect(lambda *a: finished.append(a))
+        with mock.patch.object(session, "_stream_completion", side_effect=stream):
+            session.send_message("Load the data")
+            end = time.monotonic() + 20
+            while not finished and time.monotonic() < end:
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+        self.assertTrue(finished, "the run did not finish")
+        return results
+
+
+class FlowTests(ChatTestCase):
+    def test_wrong_arguments_are_refused_before_anybody_is_asked(self):
+        codes = self.chat(("files", {"action": "rename", "file": "a"}), ("files", {"action": "copy"}), ("files", {"path": "a"}))
+        self.assertEqual((codes, self.asked, self.ran), (["BAD_ARGUMENT"] * 3, [], []))
+
+    def test_one_tool_name_instead_of_a_list_is_understood(self):
+        self.chat(("enable_qgis_tools", {"tool_names": "files"}))
+        self.assertNotIn("files", self.offered[0])
+        self.assertIn("files", self.offered[1])
+
+    def test_internal_arguments_and_the_label_of_the_model_are_dropped(self):
+        self.chat(("files", {"action": "rename", "step_label": "Reading the parcel table", "_prefetched": {"x": 1}, "_out_dir": "C:/"}))
+        self.assertEqual((self.shown, self.ran), ([{"action": "rename"}], [{"action": "rename"}]))
+
+    def test_a_call_that_cannot_work_is_refused_before_anybody_is_asked(self):
+        self.assertEqual(self.chat(("files", {"action": "delete", "path": "missing"})), ["FILE_NOT_FOUND"])
+        self.assertEqual((self.asked, self.ran), ([], []))
+
+    def test_allow_for_session_covers_one_action(self):
+        self.assertEqual(self.chat(RENAME, RENAME, DELETE, DELETE, answers=["allow_session"]), ["done"] * 4)
+        self.assertEqual([q.danger for q in self.asked], ["write", "destructive", "destructive"])
+
+    def test_lost_work_is_asked_in_autopilot_and_after_allow_for_session(self):
+        self.chat(RENAME, UNSAVED, answers=["allow_session"])
+        self.assertEqual(self.chat(UNSAVED, DELETE, mode="autopilot", answers=["deny"]), ["USER_DENIED", "done"])
+        self.assertEqual([q.notices for q in self.asked], [(), LOST, LOST])
+
+    def test_ask_mode_is_read_only(self):
+        self.assertEqual(self.chat(RENAME, mode="ask"), ["READ_ONLY_MODE"])
+        self.assertEqual((self.asked, self.ran), ([], []))
+
+
+class OutsideFolderTests(ChatTestCase):
+    """Files outside the Connected Folders are asked in every mode, every time."""
+
+    def test_autopilot_asks_every_time_and_shows_the_path(self):
+        call = ("add_data", {"uri": OUTSIDE})
+        self.assertEqual(self.chat(call, call, mode="autopilot", answers=["allow_once", "deny"]), ["done", "USER_DENIED"])
+        self.assertEqual([(q.outside_paths, q.session_key) for q in self.asked], [((OUTSIDE,), None)] * 2)
+
+    def test_session_approval_does_not_cover_outside_files(self):
+        self.chat(*(("add_data", {"uri": u}) for u in ("https://e.com/a.geojson", "https://e.com/b.geojson", OUTSIDE)), answers=["allow_session"])
+        self.assertEqual([q.outside_paths for q in self.asked], [(), (OUTSIDE,)])
+
+    def test_autopilot_does_not_ask_for_online_data(self):
+        self.assertEqual(self.chat(("add_data", {"uri": "https://example.com/a.geojson"}), mode="autopilot"), ["done"])
+        self.assertEqual(self.asked, [])
+
+
+@unittest.skipIf(start_qgis() is None, "needs a headless QGIS (python-qgis)")
+class CardTests(unittest.TestCase):
+    def card(self, question):
+        """(text, visible buttons by name, answers) of the card in the chat."""
+        card = widgets.ApprovalRequestCard("c1", "files", {"action": "rename"}, question)
+        self.addCleanup(card.deleteLater)
+        answers = []
+        card.decision_submitted.connect(lambda *a: answers.append(a))
+        buttons = {b.text(): b for b in card.findChildren(QPushButton) if not b.isHidden()}
+        return "\n".join(lbl.text() for lbl in card.findChildren(QLabel)), buttons, answers
+
+    def test_session_button_says_what_it_covers(self):
+        text, buttons, answers = self.card(approval.Approval("write", "files:rename:write"))
+        self.assertEqual(list(buttons), ["Allow Once", "Allow for Session", "Deny"])
+        self.assertIn("files (rename)", text)
+        buttons["Allow for Session"].click()
+        self.assertEqual(answers, [("c1", "allow_session")])
+
+    def test_no_session_button_when_every_call_is_asked(self):
+        text, buttons, _ = self.card(approval.Approval("destructive", None))
+        self.assertEqual(list(buttons), ["Allow Once", "Deny"])
+        self.assertIn("files (destructive)", text)
+        self.assertNotIn("for Session", text)
+
+    def test_notices_and_paths_are_shown_escaped_and_without_passwords(self):
+        question = approval.Approval("write", None, ("lost: <b>x</b>\nsecond line",), ("<i>y</i>", "host=h password=hunter2"))
+        text = self.card(question)[0]
+        for part in ("lost: &lt;b&gt;x&lt;/b&gt;", "second line", "&lt;i&gt;y&lt;/i&gt;"):
+            self.assertIn(part, text)
+        self.assertNotIn("hunter2", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

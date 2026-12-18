@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 from qgis.PyQt.QtCore import QObject, pyqtSignal
 
+from .approval import approval_for
 from .compat import capture_qgis_net_config, open_url_with_qgis_net, set_active_cancel_event
 from .connected_folders import format_connected_folders_prompt
 from .connected_sources import format_connected_sources_prompt
@@ -40,6 +41,7 @@ from .output_guard import (
 )
 from .profiles import ProviderProfile, scrub_payload, scrub_secrets, validate_base_url
 from .settings import SettingsStore
+from .path_guard import paths_outside_folders
 from .spatial_harness import (
     EpisodicSpatialMemory,
     build_post_execution_digest,
@@ -47,7 +49,7 @@ from .spatial_harness import (
     preflight_check_tool_call,
     select_domain_skills_prompt,
 )
-from .tool_registry import ToolRegistry
+from .tool_registry import META_TOOL_SPECS, ToolRegistry
 
 MAX_AGENT_STEPS = 50
 MAX_FREE_META_TURNS = 12
@@ -64,8 +66,8 @@ SYSTEM_PROMPT_SPATIAL = """You are Q-Copilot, a senior GIS analyst, spatial engi
 4. `@LayerName` / `@[Layer With Spaces]` refers to attached project layers. When `<quoted_context>` is present, focus directly on the quoted snippet(s).
 5. After styling or layout changes, verify quality with `audit_cartography_and_quality` (or `render_map` if Vision is active).
 6. Strict Factual Grounding: NEVER guess administrative/place names (desa, kecamatan, kabupaten, kota, provinsi) from raw coordinates (`bbox_wgs84`, `lat/lon`) or map tile codes (`DEMNAS_xxxx`, RBI sheet numbers) — only state place names explicitly present in attributes/filenames/user text or returned by `reverse_geocode` (call `reverse_geocode` only if the user asks for the location). Report ONLY verified tool facts; NEVER write unsolicited advice or speculation ("jika butuh...", "kalau ingin...", "kemungkinan tertutup...") in prose — put optional follow-ups strictly inside `<next_actions>`.
-7. Editing works like a person in QGIS: `edit_features`, `calculate_field` (Field Calculator) and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them in the Attribute Table and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits cannot be undone, so confirm with `ask_user` before saving or deleting. `open_project` / `new_project` refuse to drop unsaved work: ask the user before passing discard_unsaved_changes=true.
-8. GeoQC: decide by the audit `verdict` (PASS/FAIL), never by `quality_score` alone (one serious error in a large layer barely lowers the score). An enclosed gap may be a real polygon that was simply not loaded (outside the selected area or filtered out); check before calling it an error. Prefer `geoqc_repair_safely` mode 'safe' or 'intrinsic'; use 'coverage' only when the user wants overlaps/gaps fixed, keep the default thresholds unless the user asks, and report `flagged_for_human_review` items to the user.
+7. Editing works like a person in QGIS: `edit_features`, `calculate_field` (Field Calculator) and `manage_fields` put changes in the layer's edit buffer (Toggle Editing ON) so the user can review them in the Attribute Table and undo with Ctrl+Z. Keep commit=false unless the user asked to save; then use `manage_layer_editing(action='save')`. Saved data edits cannot be undone, so confirm with `ask_user` before saving or deleting. `open_project` / `new_project` refuse to drop unsaved work, also temporary layers: ask the user before passing discard_unsaved_changes=true. Existing files, layouts, labels and classes are kept: pass overwrite=true or replace=true only when the user asked for it.
+8. GeoQC: decide by the audit `verdict`, not `quality_score` (one serious error barely lowers it). PARTIAL is not a pass: say what was not checked (`partial_reasons`). An enclosed gap may be a polygon that was not loaded (outside the area or filtered out); check before calling it an error. Prefer `geoqc_repair_safely` mode 'safe' or 'intrinsic'; use 'coverage' only when the user wants overlaps/gaps fixed, keep the default thresholds unless asked, and report `warnings` and `flagged_for_human_review` items.
 """
 
 
@@ -183,20 +185,53 @@ _ACTION_INTENT_RE = re.compile(
     r"intersect(?:ion)?|overlay|reproject|proyeksi|hitung|buat(?:kan)?|ubah|ganti|atur|"
     r"style|symbology|simbologi|choropleth|label(?:ing)?|layout|export|ekspor|simpan|"
     r"hapus|remove|perbaiki|repair|fix|audit|geoqc|zoom|jalankan|eksekusi|execute|"
-    r"query|sql|pyqgis|add_data|spatial\s+join|merge|rapikan|lanjutkan|urutkan|ganti\s+warna)\b",
+    r"query|sql|pyqgis|add_data|spatial\s+join|merge|rapikan|lanjutkan|continue|urutkan|ganti\s+warna)\b",
     re.IGNORECASE,
 )
-_PURE_CONCEPTUAL_PREFIX_RE = re.compile(
-    r"^\s*(?:apa\s+itu|apa\s+arti|apa\s+bedanya|jelaskan|kenapa|mengapa|bagaimana\s+cara|"
-    r"what\s+is|what\s+does|explain|why\s+does|how\s+does)\b",
+_CONCEPT_QUESTION_RE = re.compile(
+    r"^\s*(?:(?:halo|hai|hi|hello|hey|tolong|mohon|coba|please|bisa(?:kah)?(?:\s+(?:kamu|anda))?|(?:can|could|would)\s+you)[\s,]+)*"
+    r"(?:apa\s+(?:itu|arti(?:nya)?|beda(?:nya)?|perbedaan(?:nya)?|fungsi(?:nya)?|maksud(?:nya)?|yang\s+dimaksud)|"
+    r"jelaskan|kenapa|mengapa|kapan|(?:bagaimana|gimana)\s+cara(?:nya)?|"
+    r"what(?:['’]s|\s+(?:is|are|do|does))|explain|why\s+(?:is|are|do|does|did)|when\s+(?:to|do|should)|"
+    r"how\s+(?:to|does|(?:do|can|could|should|would)\s+(?:i|we|you)))\b"
+    r"|^\s*[\w\s-]{1,40}\bitu\s+apa(?:\s+(?:sih|ya))?\s*\?*\s*$",
     re.IGNORECASE,
 )
-_STRICT_IMPERATIVE_RE = re.compile(
-    r"\b(load|muat|tambah(?:kan)?|tampilkan|clip|buffer|dissolve|intersect|reproject|"
-    r"buat(?:kan)?|ubah|ganti|atur|export|ekspor|simpan|hapus|perbaiki|repair|"
-    r"jalankan|eksekusi|execute|add_data|zoom|seleksi|filter)\b",
+# English verbs double as nouns and appear in questions ("open data", "which should I delete?"),
+# so they count only where a command can start.
+_EN_COMMAND_VERBS = (
+    r"(?:add|apply|calculate|change|compute|convert|create|delete|display|draw|edit|fix|generate|hide|join|"
+    r"make|modify|move|open|rename|replace|run|save|set|show|sort|turn\s+(?:on|off)|update)\b"
+)
+_EN_COMMAND_RE = re.compile(
+    r"(?:^|[.!?;:,\n]|\b(?:and|then|now|also|please|let['’]s|(?:can|could|would|will)\s+you|(?<!how\s)to))\s*"
+    + _EN_COMMAND_VERBS,
     re.IGNORECASE,
 )
+_ID_COMMAND_VERBS = (
+    r"(?:(?:buat|tambah|hapus|simpan|ganti|ubah)(?:kan)?|atur|perbaiki|hitung|muat|buka|tampilkan|jalankan|"
+    r"eksekusi|seleksi|rapikan|urutkan|ekspor|lanjutkan)\b"
+)
+# GIS operations are also the names of concepts ("what is a buffer?")
+_GIS_OPERATIONS = (
+    r"(?:load|select|filter|clip|buffer|dissolve|intersect|overlay|reproject|merge|repair|audit|export|zoom|"
+    r"execute|remove|label|style)\b"
+)
+# After a concept question, a command must open a new sentence or step: "What is NDVI? Create it"
+_FOLLOW_UP_COMMAND_RE = re.compile(
+    r"(?:[.!?;]\s+|\n\s*|\b(?:then|please|lalu|kemudian|terus|setelah\s+itu|selanjutnya|tolong)\s+)"
+    rf"(?:{_EN_COMMAND_VERBS}|{_ID_COMMAND_VERBS}|{_GIS_OPERATIONS})",
+    re.IGNORECASE,
+)
+# "Explain the result and clip the layer" is a command, "explain how to buffer and clip" is not
+_JOINED_COMMAND_RE = re.compile(
+    rf"(?:,|\b(?:and|dan))\s*(?:{_ID_COMMAND_VERBS}|"
+    rf"(?:{_EN_COMMAND_VERBS}|{_GIS_OPERATIONS})\s+(?:the|this|these|that|it|them|my|all|an?|layer)\b)",
+    re.IGNORECASE,
+)
+_HOW_OR_COMPARISON_RE = re.compile(r"\b(?:how|difference|cara(?:nya)?|beda(?:nya)?|perbedaan(?:nya)?)\b", re.IGNORECASE)
+# Recovery card: the "Stop & mark as Incomplete" option, or the same typed by the user (English or Indonesian)
+_STOP_CHOICE_RE = re.compile(r"^\s*(?:stop|hentikan)\b|\bincomplete\b|belum selesai", re.IGNORECASE)
 _EMBEDDED_TOOL_TAG_RE = re.compile(
     r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>|```(?:tool_call|function_call)\s*\n(\{[\s\S]*?\})\s*```",
     re.IGNORECASE,
@@ -208,9 +243,12 @@ def prompt_requires_action_execution(prompt_text: str) -> bool:
     txt = str(prompt_text or "").strip()
     if not txt:
         return False
-    if _PURE_CONCEPTUAL_PREFIX_RE.search(txt) and not _STRICT_IMPERATIVE_RE.search(txt):
-        return False
-    return bool(_ACTION_INTENT_RE.search(txt))
+    if _CONCEPT_QUESTION_RE.search(txt):
+        return bool(
+            _FOLLOW_UP_COMMAND_RE.search(txt)
+            or (_JOINED_COMMAND_RE.search(txt) and not _HOW_OR_COMPARISON_RE.search(txt))
+        )
+    return bool(_ACTION_INTENT_RE.search(txt) or _EN_COMMAND_RE.search(txt))
 
 
 def extract_embedded_tool_calls(text: str, valid_tool_names: set[str]) -> tuple[list[dict[str, Any]], str]:
@@ -306,7 +344,7 @@ class QCopilotSession(QObject):
     status_changed = pyqtSignal(str, str)                     # (run_id, status_line)
     tool_started = pyqtSignal(str, str, str, object)          # (run_id, tc_id, tool_name, args)
     tool_finished = pyqtSignal(str, str, str, object)         # (run_id, tc_id, tool_name, result)
-    approval_needed = pyqtSignal(str, str, str, object, str)  # (run_id, tc_id, tool_name, args, danger)
+    approval_needed = pyqtSignal(str, str, str, object, object)  # (run_id, tc_id, tool_name, args, Approval)
     question_needed = pyqtSignal(str, str, object)            # (run_id, tc_id, args)
     preflight_dispatch_requested = pyqtSignal(str, str, object)        # (waiter_id, tool_name, args)
     main_dispatch_requested = pyqtSignal(str, str, str, object, bool)  # (run_id, tc_id, tool_name, args, need_symbolic_qa)
@@ -330,7 +368,7 @@ class QCopilotSession(QObject):
         self._lock = threading.Lock()
         self._threads: dict[str, list[dict[str, Any]]] = {}
         self._enabled_tools: dict[str, set[str]] = {}
-        self._session_approved_tools: set[str] = set()
+        self._session_approvals: set[str] = set()  # `Approval.session_key` of what the user allowed for this session
         self._active_cancels: dict[str, threading.Event] = {}
         self._waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         self._latest_ctx_snapshot: dict[str, Any] = {}
@@ -384,12 +422,19 @@ class QCopilotSession(QObject):
         ev.set()
 
     def _preflight_on_main_thread(self, waiter_id: str, tool_name: str, args: object) -> None:
-        """Executes `preflight_check_tool_call` safely on the Main Qt Thread."""
+        """Checks a call on the Main Qt Thread before anybody is asked, and collects what the question must say."""
         parsed = args if isinstance(args, dict) else {}
-        try:
-            pf = preflight_check_tool_call(tool_name, parsed)
-        except Exception as exc:
-            pf = {"ok": True, "auto_healed": [], "_pf_note": str(exc)}
+        spec = self._registry.get_tool(tool_name)
+        refusal = spec.run_precheck(parsed)
+        if refusal is not None:
+            pf = {"ok": False, "refusal": refusal}
+        else:
+            try:
+                pf = preflight_check_tool_call(tool_name, parsed)
+            except Exception as exc:
+                pf = {"ok": True, "auto_healed": [], "_pf_note": str(exc)}
+            pf["outside_paths"] = paths_outside_folders(tool_name, parsed, self._settings)
+            pf["notices"] = spec.collect_notices(parsed)
         with self._lock:
             entry = self._waiters.get(waiter_id)
         if entry is not None:
@@ -569,17 +614,6 @@ class QCopilotSession(QObject):
         extra += select_domain_skills_prompt(routing_hint or user_prompt_hint)
         extra += build_output_contract_prompt(effort, ctx, user_prompt=user_prompt_hint)
         return SYSTEM_PROMPT_SPATIAL + extra
-
-    def _needs_user_approval(self, danger: str, mode: str, tool_name: str, always_confirm: bool) -> bool:
-        if always_confirm:
-            return tool_name not in self._session_approved_tools
-        if danger == "read":
-            return False
-        if mode == "autopilot":
-            return False
-        if tool_name in self._session_approved_tools:
-            return False
-        return True
 
     def _finalize_and_emit(
         self,
@@ -819,7 +853,7 @@ class QCopilotSession(QObject):
                         err_detail = (
                             f"{failed_tools[-1][0]}: {failed_tools[-1][1]}"
                             if failed_tools
-                            else "tidak ada tool QGIS yang dijalankan (hanya teks narasi)"
+                            else "no QGIS tool was run (narrative text only)"
                         )
                         if (not is_final_synthesis) and gate_retries < max_gate_retries:
                             gate_retries += 1
@@ -827,15 +861,15 @@ class QCopilotSession(QObject):
                             final_text = ""
                             self.status_changed.emit(
                                 run_id,
-                                f"Verifikasi gagal ({gate_retries}/{max_gate_retries}) · Memaksa eksekusi tool...",
+                                f"Verification failed ({gate_retries}/{max_gate_retries}) · Forcing tool execution...",
                             )
                             retry_directive = (
                                 "[EXECUTION GATE REJECTED — DO NOT CLAIM COMPLETION]: "
-                                f"Alasan: {err_detail}. "
-                                "Jangan menulis narasi proses dalam teks saja. Panggil structured tool QGIS secara langsung "
+                                f"Reason: {err_detail}. "
+                                "Do not just narrate the process in text. Call the structured QGIS tools directly "
                                 "(`add_data`, `workspace_load_to_canvas`, `connection_load_to_canvas`, `run_processing`, "
-                                "`set_layer_style`, `zoom_to_layer`, `manage_layer_tree`, dsb.) "
-                                "untuk mengeksekusi permintaan pengguna sekarang."
+                                "`set_layer_style`, `zoom_to_layer`, `manage_layer_tree`, etc.) "
+                                "to carry out the user's request now. Keep replying in the user's language."
                             )
                             with self._lock:
                                 self._threads.setdefault(thread_id, []).append({"role": "user", "content": retry_directive})
@@ -854,16 +888,16 @@ class QCopilotSession(QObject):
                                 gate_tc_id,
                                 {
                                     "question": (
-                                        f"Eksekusi belum terverifikasi setelah {gate_retries}x percobaan otomatis "
-                                        f"({err_detail}). Tugas BELUM selesai. Pilih langkah lanjutan:"
+                                        f"Execution is still unverified after {gate_retries} automatic retries "
+                                        f"({err_detail}). The task is NOT complete. Choose how to proceed:"
                                     ),
                                     "options": [
-                                        "Coba ulang paksa lewat structured tool",
-                                        "Hentikan & tandai Belum Selesai",
+                                        "Retry with a structured tool",
+                                        "Stop & mark as Incomplete",
                                     ],
                                 },
                             )
-                            self.status_changed.emit(run_id, "Menunggu konfirmasi pemulihan eksekusi...")
+                            self.status_changed.emit(run_id, "Waiting for your recovery choice...")
                             while not g_ev.wait(0.25):
                                 if cancel_ev.is_set():
                                     with self._lock:
@@ -873,7 +907,7 @@ class QCopilotSession(QObject):
                             with self._lock:
                                 self._waiters.pop(gate_tc_id, None)
                             user_choice = str((g_box.get("payload") or {}).get("user_answer") or "").strip()
-                            if user_choice and "hentikan" not in user_choice.lower() and "belum selesai" not in user_choice.lower():
+                            if user_choice and not _STOP_CHOICE_RE.search(user_choice):
                                 gate_retries = max(0, max_gate_retries - 1)
                                 final_text = ""
                                 with self._lock:
@@ -881,14 +915,14 @@ class QCopilotSession(QObject):
                                         "role": "user",
                                         "content": (
                                             f"[USER RECOVERY CHOICE]: {user_choice}. "
-                                            "Eksekusi sekarang menggunakan structured tool QGIS yang valid; dilarang menjawab dengan teks saja."
+                                            "Execute it now with a valid structured QGIS tool; do not answer with text only. Keep replying in the user's language."
                                         ),
                                     })
                                 continue
 
                         fail_msg = (
-                            f"**Tugas belum selesai (Fail-Closed)** — eksekusi tool tidak terverifikasi "
-                            f"({err_detail}). Tidak ada perubahan yang dapat dikonfirmasi pada `map canvas` / `QgsProject`."
+                            f"**Task incomplete (Fail-Closed)** — tool execution could not be verified "
+                            f"({err_detail}). No changes could be confirmed on the `map canvas` / `QgsProject`."
                         )
                         with self._lock:
                             self._threads.setdefault(thread_id, []).append({"role": "assistant", "content": fail_msg})
@@ -963,6 +997,9 @@ class QCopilotSession(QObject):
 
                     digest_obj = None
                     sym_qa_obj = None
+                    spec = self._registry.get_tool(fn_name) or META_TOOL_SPECS.get(fn_name)
+                    # The tool, its danger level and the question use the checked arguments; `args` only names the progress card
+                    call_args, arg_error = spec.check(args) if spec is not None else ({}, None)
 
                     if args_parse_err:
                         payload_obj = {
@@ -972,14 +1009,18 @@ class QCopilotSession(QObject):
                         }
                         self.tool_started.emit(run_id, tc_id, fn_name or "tool", {})
                         self.tool_finished.emit(run_id, tc_id, fn_name or "tool", payload_obj)
+                    elif arg_error is not None:
+                        payload_obj = arg_error
+                        self.tool_started.emit(run_id, tc_id, fn_name, args)
+                        self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                     elif fn_name == "search_qgis_tools":
                         payload_obj = self._registry.search(
-                            str(args.get("query") or ""),
-                            str(args.get("category") or "all"),
+                            str(call_args.get("query") or ""),
+                            str(call_args.get("category") or "all"),
                             read_only=(mode == "ask"),
                         )
                     elif fn_name == "enable_qgis_tools":
-                        req_names = [str(x).strip() for x in (args.get("tool_names") or []) if str(x).strip()]
+                        req_names = [str(x).strip() for x in call_args["tool_names"] if str(x).strip()]
                         act, miss = [], []
                         with self._lock:
                             bkt = self._enabled_tools.setdefault(thread_id, set())
@@ -995,7 +1036,7 @@ class QCopilotSession(QObject):
                         box: dict[str, Any] = {}
                         with self._lock:
                             self._waiters[tc_id] = (ev, box)
-                        self.question_needed.emit(run_id, tc_id, args)
+                        self.question_needed.emit(run_id, tc_id, call_args)
                         while not ev.wait(0.25):
                             if cancel_ev.is_set():
                                 with self._lock:
@@ -1006,13 +1047,12 @@ class QCopilotSession(QObject):
                             self._waiters.pop(tc_id, None)
                         payload_obj = box.get("payload", {"user_answer": ""})
                     else:
-                        spec = self._registry.get_tool(fn_name)
                         if spec is None:
                             payload_obj = {"_error": f"Tool '{fn_name}' is not registered. Call `search_qgis_tools` first.", "code": "UNKNOWN_TOOL"}
                             self.tool_started.emit(run_id, tc_id, fn_name or "unknown_tool", args)
                             self.tool_finished.emit(run_id, tc_id, fn_name or "unknown_tool", payload_obj)
                         else:
-                            eff_danger = spec.effective_danger(args)
+                            eff_danger = spec.effective_danger(call_args)
                             if mode == "ask" and eff_danger != "read":
                                 payload_obj = {
                                     "_error": f"Tool `{fn_name}` requires write permission, but current mode is ASK (Read-Only). Switch permission mode to Careful or Autopilot.",
@@ -1021,12 +1061,12 @@ class QCopilotSession(QObject):
                                 self.tool_started.emit(run_id, tc_id, fn_name, args)
                                 self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                             else:
-                                pf = self._wait_on_main_preflight(fn_name, args, cancel_ev)
+                                pf = self._wait_on_main_preflight(fn_name, call_args, cancel_ev)
                                 if pf is None:
                                     self._finalize_and_emit(run_id, thread_id, "cancelled", final_text, in_tok, out_tok, effort, executed_tools, extra_stats=_timing_stats())
                                     return
                                 if not pf.get("ok", True):
-                                    payload_obj = {
+                                    payload_obj = pf.get("refusal") or {
                                         "_error": pf["error"],
                                         "code": pf.get("code", "SPATIAL_PREFLIGHT_COACH"),
                                         "suggestion": pf.get("suggestion", ""),
@@ -1036,12 +1076,14 @@ class QCopilotSession(QObject):
                                     self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                                 else:
                                     approved = True
-                                    if self._needs_user_approval(eff_danger, mode, fn_name, spec.always_confirm):
+                                    question = approval_for(spec, call_args, mode, self._session_approvals,
+                                                            notices=pf.get("notices") or (), outside_paths=pf.get("outside_paths") or ())
+                                    if question is not None:
                                         ap_ev = threading.Event()
                                         ap_box: dict[str, Any] = {}
                                         with self._lock:
                                             self._waiters[tc_id] = (ap_ev, ap_box)
-                                        self.approval_needed.emit(run_id, tc_id, fn_name, args, eff_danger)
+                                        self.approval_needed.emit(run_id, tc_id, fn_name, call_args, question)
                                         while not ap_ev.wait(0.25):
                                             if cancel_ev.is_set():
                                                 with self._lock:
@@ -1051,16 +1093,17 @@ class QCopilotSession(QObject):
                                         with self._lock:
                                             self._waiters.pop(tc_id, None)
                                         dec = str(ap_box.get("decision") or "deny")
-                                        if dec == "allow_session":
-                                            self._session_approved_tools.add(fn_name)
-                                        approved = dec in ("allow_once", "allow_session")
+                                        lasting = dec == "allow_session" and question.session_key is not None
+                                        if lasting:
+                                            self._session_approvals.add(question.session_key)
+                                        approved = lasting or dec == "allow_once"
 
                                     if not approved:
                                         payload_obj = {"_error": f"User declined execution of `{fn_name}`.", "code": "USER_DENIED"}
                                         self.tool_started.emit(run_id, tc_id, fn_name, args)
                                         self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                                     else:
-                                        dispatch_args = dict(args)
+                                        dispatch_args = dict(call_args)
                                         if eff_danger != "read" and not wrote_checkpoint:
                                             wrote_checkpoint = True
                                             dispatch_args["_capture_checkpoint"] = True
@@ -1136,27 +1179,27 @@ class QCopilotSession(QObject):
                 if work_steps_used == max_steps and last_step_had_error and not grace_granted:
                     grace_granted = True
 
-            done_list = ", ".join(dict.fromkeys(executed_tools)) if executed_tools else "belum ada tool selesai"
-            pend_list = ", ".join(dict.fromkeys(pending_tool_names)) if pending_tool_names else "tahap berikutnya"
+            done_list = ", ".join(dict.fromkeys(executed_tools)) if executed_tools else "no tool finished yet"
+            pend_list = ", ".join(dict.fromkeys(pending_tool_names)) if pending_tool_names else "next stage"
             eff_low = str(effort or "medium").lower()
             if eff_low in ("low", "medium"):
-                pm_note = " Untuk workflow panjang, naikkan Effort ke High/Max atau simpan rangkaian rutin ke Processing Model QGIS."
+                pm_note = " For long workflows, raise Effort to High/Max or save the routine as a QGIS Processing Model."
             elif eff_low == "high":
-                pm_note = " Untuk pipeline sangat panjang, pilih Effort Max (45 step) atau simpan rangkaian rutin ke Processing Model QGIS."
+                pm_note = " For very long pipelines, choose Effort Max (45 steps) or save the routine as a QGIS Processing Model."
             else:
-                pm_note = " Untuk pipeline besar yang dijalankan berulang, pertimbangkan menyimpannya ke Processing Model QGIS."
+                pm_note = " For large pipelines you run repeatedly, consider saving them as a QGIS Processing Model."
 
             reported_used = min(work_steps_used, max_steps) or max_steps
             cutoff_msg = (
-                f"**Batas {reported_used}/{max_steps} step (Effort {effort.capitalize()}) tercapai** — "
-                f"proses berhenti sampai `{done_list}`; sisa task (`{pend_list}`) belum dijalankan.{pm_note}"
+                f"**Limit of {reported_used}/{max_steps} steps reached (Effort {effort.capitalize()})** — "
+                f"stopped after `{done_list}`; remaining tasks (`{pend_list}`) have not run.{pm_note}"
             )
             combined_final = f"{final_text.strip()}\n\n{cutoff_msg}".strip() if final_text.strip() else cutoff_msg
             with self._lock:
                 self._threads.setdefault(thread_id, []).append({"role": "assistant", "content": combined_final})
             resume_chip = [{
-                "label": f"Lanjutkan sisa task ({(pending_tool_names or ['lanjut'])[0]})"[:48],
-                "prompt": f"Lanjutkan sisa task yang belum selesai (mulai dari {pend_list}) pada project ini",
+                "label": f"Continue remaining tasks ({(pending_tool_names or ['next'])[0]})"[:48],
+                "prompt": f"Continue the remaining unfinished tasks (starting from {pend_list}) in this project. Keep using the language of this conversation.",
             }]
             self._finalize_and_emit(
                 run_id, thread_id, "step_limit_reached", combined_final, in_tok, out_tok, effort, executed_tools,

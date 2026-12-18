@@ -61,7 +61,7 @@ from ..core.checkpoints import CheckpointManager
 from ..core.compat import exec_dialog, get_plugin_metadata, is_raster_layer, is_vector_layer, qt_enum
 from ..core.connected_folders import ConnectedFolderStore
 from ..core.connected_sources import ConnectedSourceStore
-from ..core.output_guard import detect_prompt_language, humanize_tool_call
+from ..core.output_guard import humanize_tool_call
 from ..core.session import QCopilotSession
 from ..core.settings import SettingsStore
 from ..core.tool_registry import ToolRegistry
@@ -628,7 +628,6 @@ class QCopilotDock(_BaseDockWidget):
         self._thread_has_messages: dict[str, bool] = {"thread-1": False}
         self._attachments: list[dict[str, Any]] = []
         self._quotes: list[dict[str, str]] = []
-        self._last_prompt_lang: str = "id"
         self._stream_cards: dict[str, list[QWidget]] = {"thread-1": []}
         self._active_assistant_cards: dict[str, AssistantMessageCard] = {}
         self._active_tool_cards: dict[str, ToolExecutionCard] = {}
@@ -764,7 +763,8 @@ class QCopilotDock(_BaseDockWidget):
         ctrl.addWidget(self._btn_plus)
 
         self._cb_perm = QComboBox(self._composer_card)
-        self._cb_perm.setToolTip("AI Permission Mode: Ask (Read-Only) · Careful (Confirm Writes) · Autopilot")
+        self._cb_perm.setToolTip("AI Permission Mode: Ask (Read-Only) · Careful (Confirm Writes) · "
+                                 "Autopilot (asks only for files outside your folders, unsaved work or code)")
         self._cb_perm.addItem("Ask (RO)", "ask")
         self._cb_perm.addItem("Careful", "careful")
         self._cb_perm.addItem("Autopilot", "autopilot")
@@ -775,7 +775,7 @@ class QCopilotDock(_BaseDockWidget):
 
         self._cb_effort = QComboBox(self._composer_card)
         self._cb_effort.setToolTip(
-            "Kedalaman & Kuota Step Sekali Jalan: Low (6 step / 2 task) · Medium (14 step / 5 task) · High (28 step / 8 task) · Max (45 step / 12 task)"
+            "Depth & step budget per run: Low (6 steps / 2 tasks) · Medium (14 steps / 5 tasks) · High (28 steps / 8 tasks) · Max (45 steps / 12 tasks)"
         )
         self._cb_effort.addItem("Low", "low")
         self._cb_effort.addItem("Medium", "medium")
@@ -804,15 +804,11 @@ class QCopilotDock(_BaseDockWidget):
             )
             if kind == "image":
                 msg = (
-                    "Lepaskan untuk melampirkan gambar ke prompt"
-                    if self._last_prompt_lang == "id"
-                    else "Drop to attach image to prompt"
+                    "Drop to attach image to prompt"
                 )
             else:
                 msg = (
-                    "Lepaskan untuk menyisipkan @layer ke kalimat & menambah chip"
-                    if self._last_prompt_lang == "id"
-                    else "Drop to insert @layer at cursor & attach chip"
+                    "Drop to insert @layer at cursor & attach chip"
                 )
             self._lbl_status.setText(msg)
         else:
@@ -881,13 +877,11 @@ class QCopilotDock(_BaseDockWidget):
         if extracted["truncated"]:
             tot = extracted["total_found"]
             self._lbl_status.setText(
-                f"{len(records)} dari {tot} layer disisipkan (maks {MAX_DROPPED_LAYERS} layer sekali drop)"
+                f"Inserted {len(records)} of {tot} layers (max {MAX_DROPPED_LAYERS} layers per drop)"
             )
         else:
             self._lbl_status.setText(
-                f"{len(records)} layer disisipkan ke prompt"
-                if self._last_prompt_lang == "id"
-                else f"Inserted {len(records)} layer(s) into prompt"
+                f"Inserted {len(records)} layer(s) into prompt"
             )
 
     def _build_empty_state(self, parent: QWidget) -> QWidget:
@@ -1083,13 +1077,7 @@ class QCopilotDock(_BaseDockWidget):
 
     def _on_undo_clicked(self) -> None:
         if hasattr(self, "_session") and self._session is not None and self._session.is_running():
-            lang = str(getattr(self, "_last_prompt_lang", "id") or "id").lower()
-            busy_msg = (
-                "Wait for the active run to finish or click Stop before undoing."
-                if lang.startswith("en")
-                else "Tunggu proses aktif selesai atau klik Stop sebelum melakukan Undo."
-            )
-            self._lbl_status.setText(busy_msg)
+            self._lbl_status.setText("Wait for the active run to finish or click Stop before undoing.")
             return
 
         ok, msg = self._checkpoints.restore()
@@ -1224,18 +1212,14 @@ class QCopilotDock(_BaseDockWidget):
             self._input.setFocus()
             return
         self._lbl_status.setText(
-            "Clipboard tidak berisi gambar"
-            if self._last_prompt_lang == "id"
-            else "No image found in clipboard"
+            "No image found in clipboard"
         )
 
     def _attach_pasted_png(self, b64_png: str, name: str = "", width: int = 0, height: int = 0) -> None:
         img_count = sum(1 for a in self._attachments if str(a.get("mime", "")).startswith("image/"))
         if img_count >= _MAX_ATTACHED_IMAGES:
             self._lbl_status.setText(
-                f"Maksimal {_MAX_ATTACHED_IMAGES} gambar per prompt"
-                if self._last_prompt_lang == "id"
-                else f"Maximum {_MAX_ATTACHED_IMAGES} images per prompt"
+                f"Maximum {_MAX_ATTACHED_IMAGES} images per prompt"
             )
             return
         disp_name = name or f"Clipboard_Image_{img_count + 1}.png"
@@ -1254,15 +1238,11 @@ class QCopilotDock(_BaseDockWidget):
         dim_txt = f" ({width}x{height})" if (width and height) else ""
         if prof is not None and not prof.supports_vision:
             self._lbl_status.setText(
-                f"Gambar dilampirkan: {disp_name}{dim_txt} — aktifkan 'Image Vision' di atas agar AI bisa membacanya"
-                if self._last_prompt_lang == "id"
-                else f"Image attached: {disp_name}{dim_txt} — enable 'Image Vision' above so the model can see it"
+                f"Image attached: {disp_name}{dim_txt} — enable 'Image Vision' above so the model can see it"
             )
         else:
             self._lbl_status.setText(
-                f"Gambar dilampirkan: {disp_name}{dim_txt}"
-                if self._last_prompt_lang == "id"
-                else f"Image attached: {disp_name}{dim_txt}"
+                f"Image attached: {disp_name}{dim_txt}"
             )
 
     def _attach_image_files(self, paths: list[str]) -> int:
@@ -1295,9 +1275,7 @@ class QCopilotDock(_BaseDockWidget):
                 _LOG.debug("Cannot read sandboxed image path %s: %s", p, exc)
         if attached == 0 and blocked_sandbox:
             self._lbl_status.setText(
-                "Akses file container clipboard dibatasi macOS — salin gambar langsung (Copy Image / Screenshot)"
-                if self._last_prompt_lang == "id"
-                else "macOS blocked sandboxed clipboard file — use Copy Image or Screenshot directly"
+                "macOS blocked sandboxed clipboard file — use Copy Image or Screenshot directly"
             )
         return attached
 
@@ -1383,7 +1361,7 @@ class QCopilotDock(_BaseDockWidget):
             src = str(q.get("source") or "Assistant")
             preview = (one_line[:44] + "…") if len(one_line) > 44 else one_line
             btn = QPushButton(f"❝ [{src}] {preview}   ✕", self._quote_wrap)
-            btn.setToolTip(f"[{src}]\n{q.get('text', '')}\n\n(Klik untuk menghapus kutipan)")
+            btn.setToolTip(f"[{src}]\n{q.get('text', '')}\n\n(Click to remove this quote)")
             btn.clicked.connect(lambda _c=False, i=idx: self._remove_quote(i))
             self._quote_col.addWidget(btn)
         self._quote_wrap.setVisible(True)
@@ -1400,18 +1378,18 @@ class QCopilotDock(_BaseDockWidget):
         self._render_quote_chips()
         self._input.setFocus()
         if added:
-            self._lbl_status.setText(f"Quote ditambahkan ({len(self._quotes)}/{MAX_ACTIVE_QUOTES}) — ketik instruksi atau tekan Enter")
+            self._lbl_status.setText(f"Quote added ({len(self._quotes)}/{MAX_ACTIVE_QUOTES}) — type an instruction or press Enter")
         else:
-            self._lbl_status.setText("Kutipan tersebut sudah ada di kotak input")
+            self._lbl_status.setText("That quote is already in the input box")
 
     def act_on_quoted_selection(self, payload: object) -> None:
         if not isinstance(payload, dict) or not str(payload.get("text") or "").strip():
             return
         if self._session.is_running():
-            self._lbl_status.setText("Tunggu proses aktif selesai sebelum menjalankan kutipan.")
+            self._lbl_status.setText("Wait for the active run to finish before acting on a quote.")
             return
         self._dispatch_prompt(
-            "Tindak lanjuti dan kerjakan poin yang dikutip ini sesuai konteks project aktif.",
+            "Follow up on and carry out the quoted point in the context of the active project. Reply in the language of this conversation.",
             explicit_quotes=[dict(payload)],
             consume_composer=False,
         )
@@ -1424,7 +1402,7 @@ class QCopilotDock(_BaseDockWidget):
                 if payload:
                     self.add_quote_to_composer(payload)
                     return
-        self._lbl_status.setText("Blok potongan teks di kartu jawaban atau detail tool dulu untuk mengutip (Cmd/Ctrl+Shift+Q)")
+        self._lbl_status.setText("Select text in an answer card or tool detail first to quote it (Cmd/Ctrl+Shift+Q)")
 
     def _on_perm_changed(self, idx: int) -> None:
         if idx >= 0:
@@ -1473,8 +1451,7 @@ class QCopilotDock(_BaseDockWidget):
         if not prompt and not atts and not quotes:
             return
         if not prompt and quotes:
-            prompt = "Jelaskan atau tindak lanjuti bagian yang dikutip ini sesuai konteks project."
-        self._last_prompt_lang = detect_prompt_language(prompt, default=self._last_prompt_lang)
+            prompt = "Explain or follow up on the quoted part in the context of the project. Reply in the language of this conversation."
 
         if consume_composer:
             self._attachments.clear()
@@ -1496,7 +1473,7 @@ class QCopilotDock(_BaseDockWidget):
 
         self._update_send_button_visual(True)
         self._run_started_t0 = time.monotonic()
-        self._active_status_base = "Mengirim permintaan..." if self._last_prompt_lang == "id" else "Sending request..."
+        self._active_status_base = "Sending request..."
         self._lbl_status.setText(f"{self._active_status_base} · ⏱ 00:00")
         self._run_timer.start()
         perm = str(self._cb_perm.currentData() or self._settings.permission_mode)
@@ -1595,20 +1572,20 @@ class QCopilotDock(_BaseDockWidget):
             color = self._palette.text_muted
         self._lbl_token_badge.setStyleSheet(f"color:{color};font-size:11px;font-weight:600;")
 
-        est_note = " (termasuk estimasi lokal)" if est else ""
+        est_note = " (includes local estimates)" if est else ""
         tip = [
-            f"Ringkasan Token & Waktu Sesi ({turns} chat):",
-            f"• Context aktif terakhir: {ctx_t:,} token",
-            f"• Total Input sesi: {tot_in:,} token",
-            f"• Total Output sesi: {tot_out:,} token",
-            f"• Akumulasi sesi: {tot_all:,} token{est_note}",
+            f"Session Token & Time Summary ({turns} chats):",
+            f"• Latest active context: {ctx_t:,} tokens",
+            f"• Session input total: {tot_in:,} tokens",
+            f"• Session output total: {tot_out:,} tokens",
+            f"• Session total: {tot_all:,} tokens{est_note}",
         ]
         if tot_cached > 0:
-            tip.append(f"• Prompt Cache Hit: {tot_cached:,} token")
+            tip.append(f"• Prompt Cache Hit: {tot_cached:,} tokens")
         if tot_sec > 0:
-            tip.append(f"• Total waktu proses sesi: {format_duration(tot_sec)}")
+            tip.append(f"• Session processing time: {format_duration(tot_sec)}")
         if ctx_t >= 48_000:
-            tip.append("Tip: Context mulai besar — klik 'New Chat' untuk tugas baru agar hemat token.")
+            tip.append("Tip: the context is getting large — click 'New Chat' for a new task to save tokens.")
         self._lbl_token_badge.setToolTip("\n".join(tip))
         self._lbl_token_badge.setVisible(True)
 
@@ -1632,11 +1609,11 @@ class QCopilotDock(_BaseDockWidget):
     def _on_tool_started(self, run_id: str, tc_id: str, tool_name: str, args: object) -> None:
         self._active_assistant_cards.pop(run_id, None)
         parsed = args if isinstance(args, dict) else {}
-        tcard = ToolExecutionCard(tool_name, parsed, self._palette, lang=self._last_prompt_lang)
+        tcard = ToolExecutionCard(tool_name, parsed, self._palette)
         self._wire_card_quote_signals(tcard)
         self._active_tool_cards[tc_id] = tcard
         self._append_stream_widget(tcard)
-        human_s = humanize_tool_call(tool_name, parsed, lang=self._last_prompt_lang)
+        human_s = humanize_tool_call(tool_name, parsed)
         self._active_status_base = f"{human_s}..."
         if self._run_timer.isActive():
             self._tick_active_run_timer()
@@ -1649,13 +1626,13 @@ class QCopilotDock(_BaseDockWidget):
             tcard.mark_finished(result)
         self.refresh_counts()
 
-    def _on_approval_needed(self, _run_id: str, tc_id: str, tool_name: str, args: object, danger: str) -> None:
+    def _on_approval_needed(self, _run_id: str, tc_id: str, tool_name: str, args: object, question: object) -> None:
         parsed = args if isinstance(args, dict) else {}
-        acard = ApprovalRequestCard(tc_id, tool_name, parsed, danger, lang=self._last_prompt_lang)
+        acard = ApprovalRequestCard(tc_id, tool_name, parsed, question)
         acard.decision_submitted.connect(self._session.submit_approval)
         self._append_stream_widget(acard)
-        human_s = humanize_tool_call(tool_name, parsed, lang=self._last_prompt_lang)
-        prefix = "Menunggu izin" if self._last_prompt_lang == "id" else "Waiting for approval"
+        human_s = humanize_tool_call(tool_name, parsed)
+        prefix = "Waiting for approval"
         self._active_status_base = f"{prefix}: {human_s}"
         if self._run_timer.isActive():
             self._tick_active_run_timer()
@@ -1717,14 +1694,14 @@ class QCopilotDock(_BaseDockWidget):
         if status == "done":
             s_used = int(st_dict.get("steps_used") or 0)
             s_max = int(st_dict.get("max_steps") or 0)
-            step_s = f" ({s_used}/{s_max} step)" if (s_used and s_max) else ""
+            step_s = f" ({s_used}/{s_max} steps)" if (s_used and s_max) else ""
             self._lbl_status.setText(f"Ready{step_s}{el_s}")
         elif status == "step_limit_reached":
             s_used = int(st_dict.get("steps_used") or 0)
             s_max = int(st_dict.get("max_steps") or 0)
-            self._lbl_status.setText(f"Batas {s_used}/{s_max} step tercapai{el_s} — klik chip untuk lanjut")
+            self._lbl_status.setText(f"Limit of {s_used}/{s_max} steps reached{el_s} — click the chip to continue")
         elif status == "incomplete":
-            self._lbl_status.setText(f"Belum selesai{el_s} — eksekusi tool belum terverifikasi")
+            self._lbl_status.setText(f"Incomplete{el_s} — tool execution not verified")
         else:
             self._lbl_status.setText(f"Stopped ({status}){el_s}")
         self.refresh_counts()
