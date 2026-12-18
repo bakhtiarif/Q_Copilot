@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.2.0
+version=1.3.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -30,6 +30,22 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis,editing,field calculator,open data
 changelog=
+    1.3.0
+    - Security: a query on a data connection runs read-only unless the connection is Read & Write. Processing tools that run SQL or import into a Read-Only connection or folder are refused with READ_ONLY_TARGET, also gdal:ogrinfo with a changing -sql
+    - Security: protected files cannot be reached through ::$DATA or -wal names, broad folders such as C:\Users, ProgramData and AppData cannot be connected, and more password forms are hidden in logs and in the chat
+    - Applying a map theme counts as a change, a STAC search sent to an address outside the built-in catalogs is asked first, and a safety check that fails stops the step (PREFLIGHT_FAILED) instead of letting it run unchecked
+    - Spatial checks: buffer and offset distances are found from the algorithm itself, also when given as text or with a file as input. National data gets an equal-area CRS for areas, a single point gets its local UTM zone, and difference, disjoint and joins of layers that do not overlap run with a warning
+    - Two layers with the same name return AMBIGUOUS_LAYER with their layer IDs instead of one being picked silently
+    - spatial_aggregate_smart counts each feature once: a polygon across two zones is split by area and a point on a boundary is counted once. Ellipsoidal area uses the ellipsoid of the layer CRS and existing fields are not overwritten
+    - A wrong expression or field name returns an error instead of empty results. The project summary reports a missing CRS as null, lists how many layers were left out, and gives dates in ISO format
+    - Thematic maps: diverging palettes meet at 0, empty values get a No data class, values beyond 24 categories go to Other values, and the layer order changes only when you ask for it
+    - Field Calculator: the type of a new field is chosen from all values, not the first one
+    - Open data: missing DEM tiles are reported instead of being read as sea or 0 m, rasters keep nodata and the source grid, earthquakes on the end date are included and the 5000 event limit is reported, and geoBoundaries downloads are reused
+    - OpenStreetMap: relations become multipolygons, points, lines and polygons are loaded as separate layers, a timeout is reported as OVERPASS_INCOMPLETE instead of no data, the ODbL licence is stored with each layer, and an output folder can be chosen
+    - Data connections and folders: a WHERE filter with an unknown column returns BAD_FILTER, File Geodatabase (.gdb) folders load, and a load that loads nothing returns NOTHING_LOADED. Disable All in the Data Connections dialog works
+    - Print layouts get a north arrow and a line with the data source, CRS and date
+    - Bookmarks: list, add, zoom to and remove spatial bookmarks
+    - QGIS 4: deprecated style and legend calls are replaced
     1.2.0
     - Some steps are asked every time, in every mode including Autopilot: steps that would throw away unsaved work (your edits, a temporary layer, an unsaved project), open or write a file outside your connected folders, or let a Processing tool run Python code, start another program or send a file to a web address
     - The permission card shows the tool, its danger level, any path outside your folders, the code to check and what would be lost. It no longer shows a label written by the AI
