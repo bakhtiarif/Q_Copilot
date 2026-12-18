@@ -177,6 +177,36 @@ class PreflightTests(ChatTestCase):
         self.assertEqual(called.call_count, 1)
         self.assertEqual(self.ran[0]["_bbox"], [106.8, -6.3, 106.9, -6.2])
 
+    def open_data_chat(self, args):
+        """A chat that loads open data with the real area and folder lookup; returns what the download step was given."""
+        props = {"source": TEXT, "layer": TEXT, "output_folder": TEXT, "bbox_wgs84": {"type": "array", "items": {"type": "number"}}}
+        self.registry.register(reg.ToolSpec(name="load_open_dataset", description="d", danger="write", handler=self.run_tool,
+                                            parameters={"type": "object", "properties": props, "required": ["source"]}))
+        downloads = []
+        with mock.patch.object(se.QCopilotSession, "_prefetch_tool_in_worker",
+                               side_effect=lambda _name, a, _net: downloads.append(dict(a))):
+            codes = self.chat(("load_open_dataset", args), mode="careful")
+        return codes, downloads
+
+    def test_the_area_of_a_layer_reaches_the_download(self):
+        from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer
+
+        district = QgsVectorLayer("Polygon?crs=EPSG:4326", "district", "memory")
+        feat = QgsFeature()
+        feat.setGeometry(QgsGeometry.fromWkt("POLYGON((106.7 -6.4, 107.0 -6.4, 107.0 -6.1, 106.7 -6.1, 106.7 -6.4))"))
+        district.dataProvider().addFeatures([feat])
+        district.updateExtents()
+        QgsProject.instance().addMapLayer(district)
+        self.addCleanup(QgsProject.instance().removeMapLayer, district.id())
+        codes, downloads = self.open_data_chat({"source": "copernicus_dem", "layer": "district"})
+        self.assertEqual(codes, ["done"])
+        self.assertEqual([round(v, 1) for v in downloads[0]["bbox_wgs84"]], [106.7, -6.4, 107.0, -6.1])
+
+    def test_an_output_folder_that_is_not_connected_is_refused_before_downloading(self):
+        codes, downloads = self.open_data_chat({"source": "copernicus_dem", "bbox_wgs84": [106.7, -6.4, 107.0, -6.1],
+                                                "output_folder": "C:/not/connected"})
+        self.assertEqual((codes, downloads, self.asked, self.ran), (["PATH_NOT_ALLOWED"], [], [], []))
+
     def test_warnings_of_the_check_reach_the_model(self):
         checked = {"ok": True, "auto_healed": [], "warnings": ["The layers do not overlap."]}
         with mock.patch.object(se, "preflight_check_tool_call", return_value=checked):
