@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.3.0
+version=1.4.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -30,6 +30,20 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis,editing,field calculator,open data
 changelog=
+    1.4.0
+    - Undo puts back only what the AI changed in its last task: layers it added or removed (same layer IDs, memory layer features included), layer style, filter, name, visibility and CRS, print layouts and the project CRS. It lists the changes and asks first, keeps what you changed after the AI, never touches edit buffers, and each click goes back one task
+    - Chats are saved per project on this computer and come back when the project is opened. Rename, delete or export a chat to Markdown. Images are not saved
+    - Answers, questions and permission cards stay in the chat that asked, a new chat no longer stops a running task, and suggestion chips and the Locator keep the text you are typing
+    - Stop ends the task at once: it closes the connection to the provider, also during a streamed answer, and cancels Processing tools, which now run as QGIS tasks so QGIS stays usable
+    - Deny is final: the AI does not retry the step another way. Steps left unanswered by Stop are closed so the chat can continue
+    - The provider is retried on HTTP 429, 502, 503 and 504 (Retry-After is respected). Errors inside a stream are shown, an answer cut off by the length limit says so, and a parameter the model refuses (temperature, max_tokens) is left out and the request sent again
+    - Temperature can be Default (not sent) and 0 stays 0. Max Tokens 0 sends no limit
+    - Long tasks keep using fewer tokens: old tool results are shortened first, and every user instruction is kept when the chat is summarized
+    - API keys are stored encrypted in QGIS Authentication and read only when needed. Keys saved by older versions move there on first use
+    - An http:// Base URL is accepted only for this computer and the local network. Local addresses and the QGIS proxy exclusion list bypass the proxy
+    - The permission card shows the SQL, expression, code or path that will run. Links in answers open in the browser only, and a link to a file opens its folder
+    - The answer text is no longer rewritten: words, paths and wide tables stay as the model wrote them
+    - The panel opens at QGIS start only if you left it open, and durations no longer show 1m 60s
     1.3.0
     - Security: a query on a data connection runs read-only unless the connection is Read & Write. Processing tools that run SQL or import into a Read-Only connection or folder are refused with READ_ONLY_TARGET, also gdal:ogrinfo with a changing -sql
     - Security: protected files cannot be reached through ::$DATA or -wal names, broad folders such as C:\Users, ProgramData and AppData cannot be connected, and more password forms are hidden in logs and in the chat
