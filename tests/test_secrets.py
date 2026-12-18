@@ -8,7 +8,7 @@ import unittest
 from ._support import load
 
 folders = load("core.connected_folders")
-redaction = load("core.profiles")
+redaction = load("core.redaction")
 compat = load("core.compat")
 
 

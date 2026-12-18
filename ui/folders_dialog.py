@@ -29,6 +29,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
+from ..core.brand import PRODUCT
 from ..core.compat import qt_enum
 from ..core.connected_folders import ConnectedFolder, ConnectedFolderStore, validate_candidate_folder
 from ..core.settings import SettingsStore
@@ -39,7 +40,7 @@ class ConnectedFoldersDialog(QDialog):
 
     def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Q-Copilot — Connected Workspace Folders")
+        self.setWindowTitle(f"{PRODUCT} — Connected Workspace Folders")
         self.resize(740, 440)
         self._store = ConnectedFolderStore(settings)
         self._folders: list[ConnectedFolder] = [
@@ -48,7 +49,7 @@ class ConnectedFoldersDialog(QDialog):
 
         root = QVBoxLayout(self)
         intro = QLabel(
-            "Grant Q-Copilot direct local file access ONLY to active Connected Folders below.\n"
+            f"Grant {PRODUCT} direct local file access ONLY to active Connected Folders below.\n"
             "• Check 'Active' to allow AI tools to inspect, load, or export GeoPackages/rasters/scripts in that folder.\n"
             "• Uncheck 'Active' at any time to disconnect a folder immediately without losing it from your list."
         )
@@ -72,7 +73,7 @@ class ConnectedFoldersDialog(QDialog):
         root.addWidget(self._table, 1)
 
         actions = QHBoxLayout()
-        btn_add = QPushButton("+ Add Folder...", self)
+        btn_add = QPushButton("Add Folder…", self)
         btn_add.clicked.connect(self._on_add_folder)
         btn_enable_all = QPushButton("Enable All", self)
         btn_enable_all.clicked.connect(lambda: self._set_all_enabled(True))

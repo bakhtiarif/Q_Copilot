@@ -29,6 +29,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
+from ..core.brand import PRODUCT
 from ..core.compat import exec_dialog, qt_enum
 from ..core.connected_sources import (
     BROWSER_PROVIDER_LABELS,
@@ -129,12 +130,12 @@ class QuickRegisterServiceDialog(QDialog):
 
 class BrowserConnectionsDialog(QDialog):
     """
-    Modal governance manager opened via the `Data` button on the Q-Copilot start screen and `+` menu.
+    Modal governance manager for the QGIS Browser connections the AI may use.
     """
 
     def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Q-Copilot — QGIS Browser Data & Database Connections")
+        self.setWindowTitle(f"{PRODUCT} — QGIS Browser Data & Database Connections")
         self.resize(840, 500)
         self._store = ConnectedSourceStore(settings)
         self._entries: list[BrowserConnectionEntry] = []
@@ -142,7 +143,7 @@ class BrowserConnectionsDialog(QDialog):
 
         root = QVBoxLayout(self)
         intro = QLabel(
-            "Q-Copilot automatically detects connections configured in your QGIS Browser Panel "
+            f"{PRODUCT} automatically detects connections configured in your QGIS Browser Panel "
             "(PostgreSQL/PostGIS, MS SQL Server, Oracle, GeoPackage/SpatiaLite, STAC, WMS/WMTS, WCS, "
             "WFS / OGC API - Features, Vector/XYZ Tiles, ArcGIS REST, Cloud, 3D Scenes, SensorThings).\n"
             "• Credentials stay securely inside QGIS (`QgsAuthManager` / Windows Trusted Auth) and are NEVER sent to the AI.\n"
@@ -188,7 +189,7 @@ class BrowserConnectionsDialog(QDialog):
         root.addWidget(self._table, 1)
 
         abar = QHBoxLayout()
-        btn_add_svc = QPushButton("+ Add OGC / STAC / Tile Service...", self)
+        btn_add_svc = QPushButton("Add OGC / STAC / Tile Service…", self)
         btn_add_svc.clicked.connect(self._on_quick_add_service)
         btn_en_sel = QPushButton("Enable Visible", self)
         btn_en_sel.clicked.connect(lambda: self._set_visible_enabled(True))

@@ -16,6 +16,8 @@ Solves:
 
 from __future__ import annotations
 
+from .brand import LOG_NAME, PRODUCT, UA_NAME
+
 import logging
 
 import gc
@@ -59,7 +61,7 @@ def set_active_cancel_event(ev: threading.Event | None) -> None:
 
 
 def is_run_cancelled() -> bool:
-    """Returns True when the user clicked Stop on the active Q-Copilot run."""
+    """Returns True when the user clicked Stop on the active run."""
     with _CANCEL_LOCK:
         ev = _ACTIVE_CANCEL_EVENT
     return bool(ev is not None and ev.is_set())
@@ -83,7 +85,7 @@ def stop_and_wait_canvas_rendering() -> None:
             if hasattr(mc, "waitWhileRendering"):
                 mc.waitWhileRendering()
     except Exception:
-        logging.getLogger("q_copilot").debug("Canvas quiescence check skipped in %s", __name__)
+        logging.getLogger(LOG_NAME).debug("Canvas quiescence check skipped in %s", __name__)
 
 
 def is_remote_or_slow_layer(layer: Any) -> bool:
@@ -170,7 +172,7 @@ def run_processing_safe(alg_id: str, params: dict[str, Any], project: Any = None
         try:
             fb.progressChanged.connect(_check_cancel)
         except Exception:
-            logging.getLogger("q_copilot").debug("Feedback signal hook skipped in %s", __name__)
+            logging.getLogger(LOG_NAME).debug("Feedback signal hook skipped in %s", __name__)
 
     alg = _threadable_algorithm(alg_id)
     if alg is not None:
@@ -188,7 +190,7 @@ def run_processing_safe(alg_id: str, params: dict[str, Any], project: Any = None
                     try:
                         tstore.takeMapLayer(val)
                     except Exception:
-                        logging.getLogger("q_copilot").debug("takeMapLayer skipped in %s", __name__)
+                        logging.getLogger(LOG_NAME).debug("takeMapLayer skipped in %s", __name__)
     return res
 
 
@@ -287,7 +289,7 @@ def is_main_qt_thread() -> bool:
         if app is not None and hasattr(app, "thread") and hasattr(QThread, "currentThread"):
             return QThread.currentThread() == app.thread()
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 54)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 54)
     return True
 
 
@@ -343,7 +345,7 @@ def qgs_field(name: str, kind: str = "string", length: int = 0, prec: int = 0):
             try:
                 return QgsField(name, mt_val, type_name, length, prec)
             except TypeError:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 105)
+                logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 105)
 
     from qgis.PyQt.QtCore import QVariant
     v_owner = getattr(QVariant, "Type", QVariant)
@@ -376,14 +378,14 @@ def is_vector_layer(layer: Any) -> bool:
             if hasattr(lt_enum, "Raster") and ltype == lt_enum.Raster:
                 return False
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 136)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 136)
     try:
         from qgis.core import QgsMapLayer
         vec_t = qt_enum(QgsMapLayer, "LayerType.VectorLayer", "VectorLayer")
         if vec_t is not None and ltype == vec_t:
             return True
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 143)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 143)
     return int(ltype) == 0 if isinstance(ltype, int) else False
 
 
@@ -401,14 +403,14 @@ def is_raster_layer(layer: Any) -> bool:
             if hasattr(lt_enum, "Vector") and ltype == lt_enum.Vector:
                 return False
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 161)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 161)
     try:
         from qgis.core import QgsMapLayer
         ras_t = qt_enum(QgsMapLayer, "LayerType.RasterLayer", "RasterLayer")
         if ras_t is not None and ltype == ras_t:
             return True
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 168)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 168)
     return int(ltype) == 1 if isinstance(ltype, int) else False
 
 
@@ -421,13 +423,13 @@ def clean_attr_value(val: Any) -> Any:
         if val == _QGIS_NULL:
             return None
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 181)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 181)
     if hasattr(val, "isNull") and callable(getattr(val, "isNull", None)):
         try:
             if val.isNull():
                 return None
         except Exception:
-            logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 187)
+            logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 187)
     if str(type(val)).endswith("QVariant'>") and not val:
         return None
     if type(val).__name__ in ("QDate", "QDateTime", "QTime"):  # ISO text instead of "PyQt5.QtCore.QDate(2024, 1, 2)"
@@ -469,7 +471,7 @@ def qgis_layout_mm_unit() -> Any:
         if lu is not None and hasattr(lu, "Millimeters"):
             return lu.Millimeters
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 201)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 201)
     from qgis.core import QgsUnitTypes
     return qt_enum(QgsUnitTypes, "LayoutUnit.LayoutMillimeters", "LayoutMillimeters")
 
@@ -490,7 +492,7 @@ def qgis_no_geometry_flag() -> Any:
         if fr is not None and hasattr(fr, "NoGeometry"):
             return fr.NoGeometry
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 214)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 214)
     from qgis.core import QgsFeatureRequest
     return qt_enum(QgsFeatureRequest, "Flag.NoGeometry", "NoGeometry")
 
@@ -503,14 +505,14 @@ def is_vector_export_success(err_code: Any) -> bool:
         if ver is not None and hasattr(ver, "Success"):
             return err_code == ver.Success
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 227)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 227)
     try:
         from qgis.core import QgsVectorLayerExporter
         ok_c = qt_enum(QgsVectorLayerExporter, "ExportError.NoError", "NoError")
         if ok_c is not None:
             return err_code == ok_c
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 234)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 234)
     return err_code == 0
 
 
@@ -625,7 +627,7 @@ def layer_file(layer: Any) -> tuple[str, str]:
             path = source.split("|", 1)[0].strip()
         return (path, str(clean_attr_value(parts.get("layerName")) or "")) if path else ("", "")
     except Exception as exc:
-        logging.getLogger("q_copilot").debug("Could not read the source of a layer: %s", exc)
+        logging.getLogger(LOG_NAME).debug("Could not read the source of a layer: %s", exc)
         return "", ""
 
 
@@ -1012,7 +1014,7 @@ def sync_canvas_after_layer_load(
             mc.refresh()
         return {"refreshed": True, "zoomed": zoomed}
     except Exception:
-        logging.getLogger("q_copilot").debug("Canvas sync skipped in %s", __name__)
+        logging.getLogger(LOG_NAME).debug("Canvas sync skipped in %s", __name__)
         return {"refreshed": False, "zoomed": False}
 
 
@@ -1102,7 +1104,7 @@ def capture_qgis_net_config() -> dict[str, Any]:
                 excluded = [excluded]
             cfg["no_proxy_urls"] = [str(u).strip() for u in excluded if str(u).strip()]
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 645)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 645)
 
     try:
         from qgis.core import QgsApplication
@@ -1115,7 +1117,7 @@ def capture_qgis_net_config() -> dict[str, Any]:
                 pems.append(raw_b.decode("ascii", errors="ignore"))
             cfg["ca_pems"] = [p for p in pems if "BEGIN CERTIFICATE" in p]
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 658)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 658)
 
     return cfg
 
@@ -1135,7 +1137,7 @@ def build_qgis_ssl_context(extra_ca_pems: list[str] | None = None) -> ssl.SSLCon
         if cafile and os.path.isfile(cafile):
             ctx.load_verify_locations(cafile=cafile)
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 678)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 678)
 
     if IS_WINDOWS and hasattr(ssl, "enum_certificates"):
         for store_name in ("ROOT", "CA"):
@@ -1147,7 +1149,7 @@ def build_qgis_ssl_context(extra_ca_pems: list[str] | None = None) -> ssl.SSLCon
                 if pem_chunks:
                     ctx.load_verify_locations(cadata="\n".join(pem_chunks))
             except Exception:
-                logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 690)
+                logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 690)
 
     pems = list(extra_ca_pems or [])
     if not pems and is_main_qt_thread():
@@ -1156,7 +1158,7 @@ def build_qgis_ssl_context(extra_ca_pems: list[str] | None = None) -> ssl.SSLCon
         try:
             ctx.load_verify_locations(cadata="\n".join(pems))
         except Exception:
-            logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 699)
+            logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 699)
     return ctx
 
 
@@ -1229,7 +1231,7 @@ def get_plugin_metadata(force_reload: bool = False) -> dict[str, str]:
     import configparser
 
     meta: dict[str, str] = {
-        "name": "Q-Copilot",
+        "name": PRODUCT,
         "version": "",
         "author": "Bakhtiar Arif",
         "license": "GPL-2.0-or-later",
@@ -1246,6 +1248,11 @@ def get_plugin_metadata(force_reload: bool = False) -> dict[str, str]:
                 for k, v in cp.items("general"):
                     meta[k] = v.strip()
         except Exception as exc:
-            logging.getLogger("q_copilot").debug("Failed reading metadata.txt: %s", exc)
+            logging.getLogger(LOG_NAME).debug("Failed reading metadata.txt: %s", exc)
     _PLUGIN_META_CACHE = dict(meta)
     return dict(meta)
+
+
+def user_agent() -> str:
+    """The User-Agent sent to web services: this plugin's name and version, as their usage policies ask."""
+    return f"{UA_NAME}/{get_plugin_metadata().get('version') or '0'} (+https://plugins.qgis.org)"

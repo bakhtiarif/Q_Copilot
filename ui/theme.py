@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt
 from qgis.PyQt.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 
+from ..core.brand import LOG_NAME
 from ..core.compat import qt_enum
 
 
@@ -94,7 +95,7 @@ def detect_qgis_theme() -> ThemePalette:
             if lum < 132:
                 return DARK_THEME
     except Exception:
-        logging.getLogger("q_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
+        logging.getLogger(LOG_NAME).debug("Handled non-fatal fallback in %s:%d", __name__, 95)
     return LIGHT_THEME
 
 
@@ -268,6 +269,18 @@ def make_vector_icon(kind: str, color_hex: str = "#14B8A6", size: int = 18) -> Q
         painter.drawLine(QPointF(s * 0.82, s * 0.26), QPointF(s * 0.82, s * 0.74))
         painter.drawArc(QRectF(s * 0.18, s * 0.40, s * 0.64, s * 0.20), 180 * 16, 180 * 16)
         painter.drawArc(QRectF(s * 0.18, s * 0.64, s * 0.64, s * 0.20), 180 * 16, 180 * 16)
+    elif k == "puzzle":
+        path = QPainterPath()
+        path.moveTo(s * 0.16, s * 0.30)
+        path.lineTo(s * 0.42, s * 0.30)
+        path.cubicTo(s * 0.34, s * 0.14, s * 0.62, s * 0.14, s * 0.54, s * 0.30)
+        path.lineTo(s * 0.80, s * 0.30)
+        path.lineTo(s * 0.80, s * 0.46)
+        path.cubicTo(s * 0.96, s * 0.38, s * 0.96, s * 0.66, s * 0.80, s * 0.58)
+        path.lineTo(s * 0.80, s * 0.84)
+        path.lineTo(s * 0.16, s * 0.84)
+        path.closeSubpath()
+        painter.drawPath(path)
     elif k == "send":
         path = QPainterPath()
         path.moveTo(s * 0.16, s * 0.50)
@@ -312,6 +325,15 @@ def make_vector_icon(kind: str, color_hex: str = "#14B8A6", size: int = 18) -> Q
         painter.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68))
         painter.drawLine(QPointF(s * 0.50, s * 0.45), QPointF(s * 0.50, s * 0.70))
         painter.drawPoint(QPointF(s * 0.50, s * 0.31))
+    elif k == "copy":
+        painter.drawRoundedRect(QRectF(s * 0.34, s * 0.34, s * 0.48, s * 0.48), 2.0, 2.0)
+        path = QPainterPath()
+        path.moveTo(s * 0.22, s * 0.66)
+        path.lineTo(s * 0.18, s * 0.66)
+        path.lineTo(s * 0.18, s * 0.18)
+        path.lineTo(s * 0.66, s * 0.18)
+        path.lineTo(s * 0.66, s * 0.22)
+        painter.drawPath(path)
     else:  # globe / copilot compass
         painter.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68))
         painter.drawLine(QPointF(s * 0.16, s * 0.50), QPointF(s * 0.84, s * 0.50))

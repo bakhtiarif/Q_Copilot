@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Clean-Room Connected Folders Manager & Cross-Platform Security Boundary for Q-Copilot.
+Clean-Room Connected Folders Manager & Cross-Platform Security Boundary for the Q-Copilot plugins.
 
 Supports Windows drive letters (`C:\\...`, `D:\\...`), Windows UNC shares (`\\\\NAS\\GIS\\...`),
 macOS, and Linux, while strictly blocking access outside active Connected Folders and
@@ -16,6 +16,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .brand import FOLDERS_STEP
 from .compat import IS_WINDOWS, expand_clean_path, is_subpath, norm_path_key
 from .settings import SettingsStore
 
@@ -262,7 +263,7 @@ def resolve_in_connected_folders(
         return (
             "",
             None,
-            "No active Connected Folders. Click 'Folders' on the Q-Copilot start screen (or inside the '+' menu) to connect and enable a folder first.",
+            f"No active Connected Folders. To connect and enable a folder, {FOLDERS_STEP}.",
         )
 
     text = str(raw_path or "").strip()
@@ -351,7 +352,7 @@ def format_connected_folders_prompt(settings: SettingsStore | None = None) -> st
         return (
             f"\n\n<connected_folders status=\"none\">\n"
             f"No active Connected Folders are mounted{note}. You cannot access local disk folders outside active Connected Folders. "
-            "Ask the user to click 'Folders' on the start screen (or inside the '+' menu) to connect and enable a folder.\n"
+            f"Ask the user to {FOLDERS_STEP} to connect and enable a folder.\n"
             "</connected_folders>"
         )
 
