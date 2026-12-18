@@ -28,6 +28,7 @@ from qgis.PyQt.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -200,6 +201,59 @@ def _format_inline_md(escaped_line: str, palette: ThemePalette) -> str:
     return out
 
 
+def new_chat_stream(parent: QWidget | None = None) -> tuple[QScrollArea, QWidget, QVBoxLayout]:
+    """The scrolling list of one chat: it scrolls down only, so every answer wraps to the width of the panel."""
+    scroll = QScrollArea(parent)
+    scroll.setWidgetResizable(True)
+    no_bar = qt_enum(Qt, "ScrollBarPolicy.ScrollBarAlwaysOff", "ScrollBarAlwaysOff")
+    if no_bar is not None:
+        scroll.setHorizontalScrollBarPolicy(no_bar)
+    container = QWidget(scroll)
+    vlay = QVBoxLayout(container)
+    vlay.setContentsMargins(10, 10, 10, 10)
+    vlay.setSpacing(8)
+    vlay.addStretch(1)
+    scroll.setWidget(container)
+    return scroll, container, vlay
+
+
+class ActionChip(QLabel):
+    """A follow-up option: its whole text, wrapped to the card; a click, Enter or Space sends its prompt."""
+
+    activated = pyqtSignal(str)
+
+    def __init__(self, label: str, prompt: str, parent: QWidget | None = None) -> None:
+        super().__init__(f"\u25b8  {label}", parent)
+        self._prompt = prompt
+        plain = qt_enum(Qt, "TextFormat.PlainText", "PlainText")
+        if plain is not None:
+            self.setTextFormat(plain)
+        self.setWordWrap(True)
+        self.setMinimumWidth(1)
+        self.setProperty("chip", True)
+        self.setToolTip(prompt)
+        focus = qt_enum(Qt, "FocusPolicy.StrongFocus", "StrongFocus")
+        if focus is not None:
+            self.setFocusPolicy(focus)
+        hand = qt_enum(Qt, "CursorShape.PointingHandCursor", "PointingHandCursor")
+        if hand is not None:
+            self.setCursor(hand)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        if event.button() == qt_enum(Qt, "MouseButton.LeftButton", "LeftButton") and self.rect().contains(pos):
+            self.activated.emit(self._prompt)
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: Any) -> None:
+        keys = {qt_enum(Qt, f"Key.{k}", k) for k in ("Key_Return", "Key_Enter", "Key_Space")}
+        if event.key() in keys:
+            self.activated.emit(self._prompt)
+            return
+        super().keyPressEvent(event)
+
+
 def markdown_to_html(text: str, palette: ThemePalette) -> str:
     """Converts common Markdown (fences, tables, headings, lists, links) to Qt RichText HTML."""
     raw = str(text or "")
@@ -365,6 +419,7 @@ class UserMessageBubble(QFrame):
 
         lbl = QLabel(self)
         lbl.setWordWrap(True)
+        lbl.setMinimumWidth(1)  # wraps to the chat; a long path or table never widens the chat
         sel_flag = qt_enum(Qt, "TextInteractionFlag.TextSelectableByMouse", "TextSelectableByMouse")
         if sel_flag is not None:
             lbl.setTextInteractionFlags(sel_flag)
@@ -405,6 +460,7 @@ class AssistantMessageCard(QFrame):
 
         self._body = QLabel(self)
         self._body.setWordWrap(True)
+        self._body.setMinimumWidth(1)  # wraps to the chat; a table or code line never widens the chat
         self._body.setOpenExternalLinks(False)
         self._body.linkActivated.connect(open_chat_link)
         sel_text = qt_enum(Qt, "TextInteractionFlag.TextBrowserInteraction", "TextBrowserInteraction")
@@ -539,11 +595,9 @@ class AssistantMessageCard(QFrame):
             prompt = str(chip.get("prompt") or label).strip()
             if not label or not prompt:
                 continue
-            btn = QPushButton(f"▸  {label}", self._chips_host)
-            btn.setProperty("pill", True)
-            btn.setToolTip(prompt)
-            btn.clicked.connect(lambda _c=False, p=prompt: self.action_chip_clicked.emit(p))
-            self._chips_lay.addWidget(btn)
+            chip = ActionChip(label, prompt, self._chips_host)
+            chip.activated.connect(self.action_chip_clicked.emit)
+            self._chips_lay.addWidget(chip)
 
         self._chips_host.setVisible(self._chips_lay.count() > 0)
 

@@ -668,12 +668,12 @@ def extract_and_validate_next_actions(
     for item in parsed:
         if isinstance(item, str):
             prompt = item.strip()
-            label = (prompt[:44] + "…") if len(prompt) > 44 else prompt
+            label = (prompt[:139] + "…") if len(prompt) > 140 else prompt  # the option wraps, so it can be read whole
         elif isinstance(item, dict):
             prompt = str(item.get("prompt") or item.get("command") or item.get("label") or "").strip()
             label = str(item.get("label") or item.get("title") or prompt).strip()
-            if len(label) > 48:
-                label = label[:47] + "…"
+            if len(label) > 140:
+                label = label[:139] + "…"
         else:
             continue
 

@@ -80,6 +80,7 @@ from .chat_widgets import (
     append_quote_bounded,
     format_duration,
     format_token_count,
+    new_chat_stream,
 )
 from .connections_dialog import BrowserConnectionsDialog
 from .folders_dialog import ConnectedFoldersDialog
@@ -1010,14 +1011,7 @@ class QCopilotDock(_BaseDockWidget):
     def _ensure_thread_stream(self, thread_id: str) -> tuple[QScrollArea, QWidget, QVBoxLayout]:
         if thread_id in self._thread_views:
             return self._thread_views[thread_id]
-        scroll = QScrollArea(self._chat_host)
-        scroll.setWidgetResizable(True)
-        container = QWidget(scroll)
-        vlay = QVBoxLayout(container)
-        vlay.setContentsMargins(10, 10, 10, 10)
-        vlay.setSpacing(8)
-        vlay.addStretch(1)
-        scroll.setWidget(container)
+        scroll, container, vlay = new_chat_stream(self._chat_host)
         self._chat_host.addWidget(scroll)
         self._thread_views[thread_id] = (scroll, container, vlay)
         return (scroll, container, vlay)
