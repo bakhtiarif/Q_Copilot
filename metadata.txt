@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.4.0
+version=1.5.0
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -30,6 +30,11 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis,editing,field calculator,open data
 changelog=
+    1.5.0
+    - Raster styling uses the Qt5 and Qt6 safe colour ramp setting from Q-Copilot MCP
+    - Web services receive a User-Agent with the plugin name and its real version
+    - Messages that point to the Folders and Data buttons use one wording everywhere
+    - Code shared with Q-Copilot MCP is now identical in both plugins and checked by tests, so fixes reach both
     1.4.0
     - Undo puts back only what the AI changed in its last task: layers it added or removed (same layer IDs, memory layer features included), layer style, filter, name, visibility and CRS, print layouts and the project CRS. It lists the changes and asks first, keeps what you changed after the AI, never touches edit buffers, and each click goes back one task
     - Chats are saved per project on this computer and come back when the project is opened. Rename, delete or export a chat to Markdown. Images are not saved
