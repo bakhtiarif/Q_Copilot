@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Multi-provider geospatial AI copilot for QGIS with topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
-version=1.5.1
+version=1.5.2
 author=Bakhtiar Arif
 email=bakhtiar.arif.mujianto@gmail.com
 about=
@@ -30,6 +30,10 @@ hasProcessingProvider=no
 license=GPL-2.0-or-later
 tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis,editing,field calculator,open data
 changelog=
+    1.5.2
+    - Follow-up options in the chat show their whole text, left-aligned, and wrap onto more lines when the panel is narrow; click, Enter or Space sends them
+    - The chat no longer scrolls sideways: answers, tables, code and your own messages always wrap to the width of the panel
+    - Follow-up option labels are kept up to 140 characters instead of being cut at 48
     1.5.1
     - Open data in the chat: a layer that is not in the project or an output_folder that is not a Read and Write Connected Folder is refused before the approval card is shown, instead of after the user allowed it
     - New tests check that the area of a layer reaches the open data download in the chat
